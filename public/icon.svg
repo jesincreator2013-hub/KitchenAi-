@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="112" fill="#1B7A43"/>
+  <!-- Steam curls -->
+  <path d="M235 170c-12-22 14-36 4-62" stroke="#F58220" stroke-width="16" stroke-linecap="round" fill="none"/>
+  <path d="M278 164c16-26-8-46 8-76" stroke="#FBBF24" stroke-width="16" stroke-linecap="round" fill="none"/>
+  <path d="M318 178c10-18 28-24 22-48" stroke="#F58220" stroke-width="12" stroke-linecap="round" fill="none"/>
+  <!-- Tilted Lid -->
+  <g transform="rotate(-14 210 185)">
+    <ellipse cx="220" cy="198" rx="126" ry="28" fill="#FFF8EE"/>
+    <ellipse cx="220" cy="190" rx="108" ry="22" fill="#FFFFFF"/>
+    <rect x="196" y="148" width="48" height="24" rx="12" fill="#FFF8EE"/>
+  </g>
+  <!-- Pot Handles -->
+  <path d="M126 270c-34 0-34 56 0 56" stroke="#FFF8EE" stroke-width="24" stroke-linecap="round" fill="none"/>
+  <path d="M386 270c34 0 34 56 0 56" stroke="#FFF8EE" stroke-width="24" stroke-linecap="round" fill="none"/>
+  <!-- Pot Body -->
+  <path d="M124 246h264v98c0 54-44 98-98 98h-68c-54 0-98-44-98-98v-98z" fill="#FFF8EE"/>
+  <ellipse cx="256" cy="246" rx="132" ry="26" fill="#156336"/>
+  <ellipse cx="256" cy="246" rx="116" ry="18" fill="#F58220"/>
+  <!-- Eyes -->
+  <circle cx="206" cy="326" r="18" fill="#3B2314"/>
+  <circle cx="212" cy="320" r="6" fill="#FFFFFF"/>
+  <circle cx="306" cy="326" r="18" fill="#3B2314"/>
+  <circle cx="312" cy="320" r="6" fill="#FFFFFF"/>
+  <!-- Rosy Cheeks -->
+  <ellipse cx="176" cy="356" rx="20" ry="11" fill="#F7A79B" opacity="0.7"/>
+  <ellipse cx="336" cy="356" rx="20" ry="11" fill="#F7A79B" opacity="0.7"/>
+  <!-- Happy Smile -->
+  <path d="M226 356c0 24 60 24 60 0z" fill="#6E281F"/>
+  <path d="M238 368c10 8 26 8 36 0" stroke="#F7A79B" stroke-width="8" stroke-linecap="round" fill="none"/>
+  <!-- Basil leaf accent -->
+  <path d="M382 140c24-28 54-14 48 16-24 24-52 12-48-16z" fill="#4ADE80"/>
+</svg>

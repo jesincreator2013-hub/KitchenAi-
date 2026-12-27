@@ -1,0 +1,6 @@
+{
+  "name": "KitchenAI",
+  "description": "Global cross-platform AI cooking companion with 200+ languages, deterministic country-aware pricing, smart Taste-Match substitutions, 3 key-free YouTube tutorials per recipe, and distraction-free Cook Mode.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
