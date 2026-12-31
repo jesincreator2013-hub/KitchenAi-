@@ -1,7 +1,6 @@
-import { GoogleGenAI } from '@google/genai';
 import { getSpeechBcp47Tag } from '../data/languages';
 import { classifyVoiceGender, waitForSystemVoices } from './voiceService';
-import { getKokoroState, downloadKokoroVoicePack, unloadKokoroModel, kokoroSpeak } from './kokoroService';
+import { getKokoroState, kokoroSpeak } from './kokoroService';
 import type { VoicePersona } from '../types/kitchen';
 
 export type TTSEngineMode = 'auto' | 'gemini' | 'kokoro' | 'device';
@@ -21,15 +20,6 @@ const audioCache = new Map<string, string>(); // cache key -> object URL
 let currentAudioElement: HTMLAudioElement | null = null;
 let currentUtterance: SpeechSynthesisUtterance | null = null;
 let currentActiveEngine: 'Gemini TTS' | 'Kokoro Offline' | 'Device Voice' = 'Device Voice';
-
-function getApiKey(): string {
-  try {
-    const env = (import.meta as { env?: Record<string, string | undefined> }).env;
-    return env?.VITE_GEMINI_API_KEY || env?.GEMINI_API_KEY || '';
-  } catch {
-    return '';
-  }
-}
 
 export function getCurrentTTSEngine(): 'Gemini TTS' | 'Kokoro Offline' | 'Device Voice' {
   return currentActiveEngine;
@@ -62,12 +52,10 @@ export async function speakText(text: string, options: TTSOptions = {}): Promise
   const rate = options.rate || 1;
 
   const isOnline = typeof navigator !== 'undefined' && navigator.onLine;
-  const apiKey = getApiKey();
 
-  // Tier 1 — Gemini TTS (Online)
-  if ((mode === 'auto' || mode === 'gemini') && isOnline && apiKey) {
-    const modelName = quality === 'expressive' ? 'gemini-3.8-flash-tts' : 'gemini-3.8-flash-lite-tts';
-    const cacheKey = `tts_${modelName}_${persona}_${langCode}_${text}`;
+  // Tier 1 — Server-side Gemini TTS proxy (/api/ai/tts)
+  if ((mode === 'auto' || mode === 'gemini') && isOnline) {
+    const cacheKey = `tts_${quality}_${persona}_${langCode}_${text}`;
 
     if (audioCache.has(cacheKey)) {
       const audioUrl = audioCache.get(cacheKey)!;
@@ -77,43 +65,35 @@ export async function speakText(text: string, options: TTSOptions = {}): Promise
       return;
     }
 
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
     try {
-      const ai = new GoogleGenAI({ apiKey });
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 15000);
-
-      // Request audio via Gemini TTS
-      const responsePromise = ai.models.generateContent({
-        model: modelName,
-        contents: `Read the following recipe step aloud naturally in voice style ${persona} (${langCode}):\n\n${text}`,
-        config: {
-          responseMimeType: 'audio/mp3',
-        },
+      const res = await fetch('/api/ai/tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text,
+          languageCode: getSpeechBcp47Tag(langCode),
+        }),
+        signal: controller.signal,
       });
 
-      const timeoutPromise = new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('Gemini TTS timeout')), 15000)
-      );
-
-      const res: any = await Promise.race([responsePromise, timeoutPromise]);
-      clearTimeout(timer);
-
-      // If binary audio returned
-      const candidates = res?.candidates || res?.output || [];
-      const part = candidates[0]?.content?.parts?.[0];
-      const audioBytes = part?.inlineData?.data || res?.audioBytes;
-
-      if (audioBytes) {
-        const blob = base64ToBlob(audioBytes, 'audio/mp3');
-        const url = URL.createObjectURL(blob);
-        audioCache.set(cacheKey, url);
-        currentActiveEngine = 'Gemini TTS';
-        options.onEngineChange?.('Gemini TTS');
-        await playAudioUrl(url, rate);
-        return;
+      if (res.ok) {
+        const data = (await res.json()) as { audioBase64?: string; mimeType?: string };
+        if (data?.audioBase64) {
+          const blob = base64ToBlob(data.audioBase64, data.mimeType || 'audio/wav');
+          const url = URL.createObjectURL(blob);
+          audioCache.set(cacheKey, url);
+          currentActiveEngine = 'Gemini TTS';
+          options.onEngineChange?.('Gemini TTS');
+          await playAudioUrl(url, rate);
+          return;
+        }
       }
     } catch {
-      // Fall through to Tier 2 / Tier 3 on HTTP 429, timeout, or failure
+      // Fall through to Tier 2 / Tier 3 on HTTP error, timeout, or offline failure
+    } finally {
+      clearTimeout(timer);
     }
   }
 

@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import {AIEffortSelector} from '../components/AIEffortSelector';
 import {EquipmentSelector} from '../components/EquipmentSelector';
+import {ProviderHealthPanel} from '../components/ProviderHealthPanel';
 import {PWAInstallButton} from '../components/PWAInstallButton';
 import {speakText, getCurrentTTSEngine} from '../services/ttsEngine';
 import {COUNTRIES} from '../data/countries';
@@ -620,11 +621,14 @@ export function SettingsView({
           </div>
 
           <p className="mt-3 text-[11px] leading-relaxed text-[#5C6573]">
-            Cloud-First AI Router (25s timeout per cloud call): <strong>TheMealDB Live</strong> →{' '}
-            <strong>Gemini Helium</strong> → <strong>Gemini 3 Flash</strong> →{' '}
-            <strong>Cloud Qwen3-0.6B Endpoint</strong> → <strong>Cloudflare AI</strong> →{' '}
-            <strong>0 MB Deterministic Offline Safety Net</strong>.
+            2-Level Free-Tier Failover (1 key per provider): <strong>Fast</strong> tries{' '}
+            <strong>Cerebras → Gemini → Groq → Workers AI</strong>.{' '}
+            <strong>Tamil / Sinhala / Multilingual / Deep Chef</strong> tries{' '}
+            <strong>Gemini → Cerebras → Groq → Workers AI</strong>. Recipe search checks{' '}
+            <strong>Cloud SQL / Supabase / R2</strong> directly first (0 AI quota used).
           </p>
+
+          <ProviderHealthPanel />
 
           {/* Crash-Free Memory Guard + Optional Tiny Offline Slot (Disabled) */}
           <div className="mt-4 rounded-xl border border-[#EFE6D5] bg-[#FFF8EE]/70 p-3.5 space-y-2.5">

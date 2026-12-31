@@ -128,8 +128,10 @@ export interface RecipeVideoTutorial {
 
 export type AIEngineTag =
   | 'TheMealDB Live'
+  | 'Cerebras'
   | 'Helium'
   | 'Gemini 3 Flash'
+  | 'Groq'
   | 'Qwen3 Cloud'
   | 'Cloudflare AI'
   | 'NVIDIA NIM'

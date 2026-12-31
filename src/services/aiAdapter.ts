@@ -748,15 +748,66 @@ export async function generateKitchenRecipe(
   );
 }
 
+function getLocalByokHeadersSafe(): Record<string, string> {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const raw = localStorage.getItem('kitchenai_byok_keys_v1');
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as {gemini?: string; cerebras?: string; groq?: string};
+    const headers: Record<string, string> = {};
+    if (parsed.gemini?.trim()) headers['x-byok-gemini'] = parsed.gemini.trim();
+    if (parsed.cerebras?.trim()) headers['x-byok-cerebras'] = parsed.cerebras.trim();
+    if (parsed.groq?.trim()) headers['x-byok-groq'] = parsed.groq.trim();
+    return headers;
+  } catch {
+    return {};
+  }
+}
+
+function getChatEndpoint(): string {
+  const proxyBase = getViteEnv('VITE_AI_PROXY_URL').replace(/\/+$/, '');
+  return proxyBase ? `${proxyBase}/chat` : '/api/ai/chat';
+}
+
+function readLocalAnswerCache(key: string): {reply: string; modelUsed: string; providerUsed?: string} | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem('kitchenai_ai_answer_cache_v1');
+    if (!raw) return null;
+    const list = JSON.parse(raw) as Array<{key: string; text: string; modelUsed: string; providerUsed?: string}>;
+    const hit = Array.isArray(list) ? list.find((e) => e.key === key) : undefined;
+    return hit?.text ? {reply: hit.text, modelUsed: hit.modelUsed, providerUsed: hit.providerUsed} : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalAnswerCache(key: string, text: string, modelUsed: string, providerUsed: string): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const raw = localStorage.getItem('kitchenai_ai_answer_cache_v1');
+    const existing = raw
+      ? (JSON.parse(raw) as Array<{key: string; text: string; modelUsed: string; providerUsed: string; savedAt: string}>)
+      : [];
+    const next = [
+      {key, text, modelUsed, providerUsed, savedAt: new Date().toISOString()},
+      ...(Array.isArray(existing) ? existing.filter((e) => e.key !== key) : []),
+    ].slice(0, 50);
+    localStorage.setItem('kitchenai_ai_answer_cache_v1', JSON.stringify(next));
+  } catch {
+    // ignore quota errors
+  }
+}
+
 export async function runQuickAIDiagnosticTest(): Promise<AIDiagnosticEntry> {
   const started = Date.now();
-  const endpoint = '/api/ai/chat';
+  const endpoint = getChatEndpoint();
   try {
     let status = 200;
     const data = await withAbortTimeout(async (signal) => {
       const res = await fetch(endpoint, {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        headers: {'Content-Type': 'application/json', ...getLocalByokHeadersSafe()},
         body: JSON.stringify({
           messages: [{role: 'user', text: 'Reply OK in two words.'}],
           languageName: 'English',
@@ -770,16 +821,17 @@ export async function runQuickAIDiagnosticTest(): Promise<AIDiagnosticEntry> {
         const msg = await readErrorPayloadMessage(res);
         throw new Error(formatHttpFailure(res.status, msg));
       }
-      return (await res.json()) as {modelUsed?: string; reply?: string};
+      return (await res.json()) as {modelUsed?: string; providerUsed?: string; reply?: string; text?: string};
     }, PROVIDER_TIMEOUT_MS);
 
+    const out = data.reply || data.text || 'OK';
     return recordAIDiagnostic({
-      tier: 'Diagnostic Ping',
+      tier: `Diagnostic Ping${data.providerUsed ? ` (${data.providerUsed})` : ''}`,
       model: data.modelUsed || 'gemini-helium',
       endpoint,
       status,
       ok: true,
-      message: `Healthy (${data.reply?.slice(0, 60) || 'OK'})`,
+      message: `Healthy (${out.slice(0, 60)})`,
       durationMs: Date.now() - started,
     });
   } catch (err) {
@@ -787,7 +839,7 @@ export async function runQuickAIDiagnosticTest(): Promise<AIDiagnosticEntry> {
     const statusMatch = msg.match(/\b(400|403|404|429|500|502|503|504)\b/);
     return recordAIDiagnostic({
       tier: 'Diagnostic Ping',
-      model: 'gemini-helium',
+      model: '2-level-router',
       endpoint,
       status: statusMatch ? Number(statusMatch[1]) : undefined,
       ok: false,
@@ -1036,12 +1088,34 @@ export async function sendChefChat(
   const langSpec = resolveLanguageSpec(languageCode, languageName);
   const systemInstruction = buildLanguageSystemInstruction(langSpec);
   const started = Date.now();
+  const endpoint = getChatEndpoint();
+  const byokHeaders = getLocalByokHeadersSafe();
+  const hasByok = Object.keys(byokHeaders).length > 0;
+  const lastUserMsg = messages.filter((m) => m.role === 'user').slice(-1)[0]?.text || '';
+  const cacheKey = `${langSpec.code.toLowerCase()}|${aiEffort}|${lastUserMsg.toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 400)}`;
+
+  // Check 50-answer localStorage cache for single repeat questions (0 API calls)
+  if (!hasByok && messages.length <= 2 && lastUserMsg.trim().length > 0) {
+    const hit = readLocalAnswerCache(cacheKey);
+    if (hit) {
+      recordAIDiagnostic({
+        tier: 'Local Answer Cache',
+        model: hit.modelUsed,
+        endpoint: 'localStorage',
+        status: 200,
+        ok: true,
+        message: 'Instant cached answer (0 API calls)',
+        durationMs: 1,
+      });
+      return {reply: hit.reply, modelUsed: `${hit.modelUsed} (cached)`, sources: []};
+    }
+  }
 
   try {
     return await withAbortTimeout(async (signal) => {
-      const res = await fetch('/api/ai/chat', {
+      const res = await fetch(endpoint, {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        headers: {'Content-Type': 'application/json', ...byokHeaders},
         body: JSON.stringify({
           messages: messages.slice(-10).map((m) => ({role: m.role, text: m.text})),
           languageName: langSpec.englishName,
@@ -1058,8 +1132,8 @@ export async function sendChefChat(
         const formatted = formatHttpFailure(res.status, rawMsg);
         recordAIDiagnostic({
           tier: 'Chef Chat',
-          model: 'gemini-helium',
-          endpoint: '/api/ai/chat',
+          model: '2-level-router',
+          endpoint,
           status: res.status,
           ok: false,
           message: formatted,
@@ -1068,20 +1142,38 @@ export async function sendChefChat(
         throw new Error(formatted);
       }
       const payload = (await res.json()) as {
-        reply: string;
+        reply?: string;
+        text?: string;
         sources?: Array<{title?: string; url: string}>;
-        modelUsed: string;
+        modelUsed?: string;
+        providerUsed?: string;
+        cached?: boolean;
+        triedCount?: number;
       };
+      const replyText = (payload.reply || payload.text || '').trim();
+      const modelUsed = payload.modelUsed || 'gemini-helium';
+      const providerUsed = payload.providerUsed || 'gemini';
+
+      if (!hasByok && replyText && lastUserMsg.trim().length > 0) {
+        writeLocalAnswerCache(cacheKey, replyText, modelUsed, providerUsed);
+      }
+
       recordAIDiagnostic({
-        tier: 'Chef Chat',
-        model: payload.modelUsed || 'gemini-helium',
-        endpoint: '/api/ai/chat',
+        tier: `Chef Chat (${providerUsed})`,
+        model: modelUsed,
+        endpoint,
         status: res.status,
         ok: true,
-        message: 'Chat reply received',
+        message: payload.cached
+          ? 'Served from server prompt cache'
+          : `Reply received${payload.triedCount ? ` (${payload.triedCount} tried)` : ''}`,
         durationMs: Date.now() - started,
       });
-      return payload;
+      return {
+        reply: replyText,
+        sources: payload.sources ?? [],
+        modelUsed: payload.cached ? `${modelUsed} (cached)` : modelUsed,
+      };
     }, PROVIDER_TIMEOUT_MS);
   } catch (err) {
     const transcript = messages

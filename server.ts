@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import 'dotenv/config';
 import express from 'express';
 import path from 'path';
@@ -1086,63 +1087,756 @@ app.post('/api/ai/translate-course', async (req, res) => {
   }
 });
 
-// 3. Multi-turn Kitchen Chef Chat (Helium -> Flash -> Qwen3 Cloud -> Cloudflare AI)
+// ---------------------------------------------------------------------------
+// 3. 2-Level Free-Tier Failover + Live API Key & Model Health Checker
+//    Strictly 1 API key per provider, rotating across ALL free models per key.
+//    No OpenRouter. Shared secrets stay server-side only (never logged/returned).
+// ---------------------------------------------------------------------------
+type RouterProviderId = 'cerebras' | 'gemini' | 'groq' | 'workers-ai';
+type RouterHealthStatus =
+  | 'OK'
+  | 'INVALID_KEY'
+  | 'RATE_LIMITED'
+  | 'MODEL_UNAVAILABLE'
+  | 'TIMEOUT'
+  | 'ERROR'
+  | 'NOT_CONFIGURED';
+
+interface RouterHealthResult {
+  provider: RouterProviderId;
+  model: string;
+  status: RouterHealthStatus;
+  httpStatus?: number;
+  latencyMs?: number;
+  retryAfterSeconds?: number;
+  message?: string;
+}
+
+const ROUTER_CEREBRAS_MODELS = ['qwen-3.8-27b', 'inkling-2-small', 'gpt-oss-120b'] as const;
+const ROUTER_GEMINI_MODELS = [
+  'gemini-helium',
+  'gemini-4-hydrogen',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash-lite',
+] as const;
+const ROUTER_GROQ_MODELS = [
+  'openai/gpt-oss-120b',
+  'openai/gpt-oss-20b',
+  'qwen/qwen3.8-27b',
+] as const;
+const ROUTER_WORKERS_AI_MODELS = ['@cf/meta/llama-3.1-8b-instruct', '@cf/meta/m2m100-1.2b'] as const;
+
+const ROUTER_TOTAL_MODELS =
+  ROUTER_CEREBRAS_MODELS.length +
+  ROUTER_GEMINI_MODELS.length +
+  ROUTER_GROQ_MODELS.length +
+  ROUTER_WORKERS_AI_MODELS.length;
+
+const modelCooldownMap = new Map<string, number>();
+const chatIpRateBuckets = new Map<string, number[]>();
+const chatPromptCache = new Map<
+  string,
+  {value: {text: string; providerUsed: string; modelUsed: string; triedCount: number}; expiresAt: number}
+>();
+let serverLastVerifyAt = 0;
+let serverVerifiedState: {
+  verifiedAt: string;
+  results: RouterHealthResult[];
+  unavailableModels: Record<string, boolean>;
+  invalidProviders: Record<string, boolean>;
+} | null = null;
+
+function constantTimeTokenMatch(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function getConfiguredFlags() {
+  return {
+    GEMINI_API_KEY: Boolean(process.env.GEMINI_API_KEY?.trim()),
+    CEREBRAS_API_KEY: Boolean(process.env.CEREBRAS_API_KEY?.trim()),
+    GROQ_API_KEY: Boolean(process.env.GROQ_API_KEY?.trim()),
+    AI: Boolean(process.env.CLOUDFLARE_AI_URL?.trim() || process.env.CLOUDFLARE_TRANSLATE_URL?.trim()),
+    CLOUDFLARE_AI_URL: Boolean(process.env.CLOUDFLARE_AI_URL?.trim()),
+    NVIDIA_NIM_API_KEY: Boolean(process.env.NVIDIA_NIM_API_KEY?.trim()),
+    QWEN_CLOUD_URL: Boolean(process.env.QWEN_CLOUD_URL?.trim()),
+  };
+}
+
+function parseRetryAfter(headerVal: string | null): number | undefined {
+  if (!headerVal) return undefined;
+  const num = Number(headerVal.trim());
+  if (Number.isFinite(num) && num > 0) return Math.min(Math.ceil(num), 3600);
+  const ts = Date.parse(headerVal);
+  if (!Number.isNaN(ts)) {
+    const sec = Math.ceil((ts - Date.now()) / 1000);
+    return sec > 0 ? Math.min(sec, 3600) : undefined;
+  }
+  return undefined;
+}
+
+function markModelCooldown(provider: string, model: string, retryAfterSec?: number): void {
+  const ms = retryAfterSec && retryAfterSec > 0 ? retryAfterSec * 1000 : 60_000;
+  modelCooldownMap.set(`${provider}:${model}`, Date.now() + ms);
+}
+
+function isModelCoolingDown(provider: string, model: string): boolean {
+  const key = `${provider}:${model}`;
+  const exp = modelCooldownMap.get(key);
+  if (!exp) return false;
+  if (Date.now() >= exp) {
+    modelCooldownMap.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function checkChatIpLimit(req: express.Request): {allowed: boolean; retryAfterSeconds: number} {
+  const ip = String(req.ip || req.socket.remoteAddress || 'unknown');
+  const now = Date.now();
+  const windowMs = 60_000;
+  const maxCalls = 10;
+  const history = (chatIpRateBuckets.get(ip) ?? []).filter((t) => now - t < windowMs);
+  if (history.length >= maxCalls) {
+    const oldest = history[0] ?? now;
+    return {allowed: false, retryAfterSeconds: Math.max(1, Math.ceil((windowMs - (now - oldest)) / 1000))};
+  }
+  history.push(now);
+  chatIpRateBuckets.set(ip, history);
+  return {allowed: true, retryAfterSeconds: 0};
+}
+
+function getCerebrasTokenBudget(effort: string): number {
+  if (effort === 'deep') return 2048;
+  if (effort === 'balanced') return 1200;
+  return 600;
+}
+
+function getServerProviderOrder(languageCode: string, effort: string): RouterProviderId[] {
+  const lang = String(languageCode || 'en').toLowerCase().trim();
+  const multilingualOrDeep =
+    effort === 'deep' ||
+    lang.startsWith('ta') ||
+    lang.startsWith('si') ||
+    (lang !== 'en' && !lang.startsWith('en-'));
+  return multilingualOrDeep
+    ? ['gemini', 'cerebras', 'groq', 'workers-ai']
+    : ['cerebras', 'gemini', 'groq', 'workers-ai'];
+}
+
+interface RouterCallOutcome {
+  ok: boolean;
+  text?: string;
+  status: RouterHealthStatus;
+  httpStatus?: number;
+  retryAfterSeconds?: number;
+  errorMessage?: string;
+  latencyMs: number;
+}
+
+async function callServerOpenAIProvider(params: {
+  url: string;
+  apiKey: string;
+  model: string;
+  systemPrompt: string;
+  userPrompt: string;
+  maxCompletionTokens?: number;
+  maxTokens?: number;
+  timeoutMs: number;
+}): Promise<RouterCallOutcome> {
+  const started = Date.now();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), params.timeoutMs);
+  try {
+    const body: Record<string, unknown> = {
+      model: params.model,
+      messages: [
+        ...(params.systemPrompt ? [{role: 'system', content: params.systemPrompt}] : []),
+        {role: 'user', content: params.userPrompt},
+      ],
+    };
+    if (typeof params.maxCompletionTokens === 'number') {
+      body.max_completion_tokens = params.maxCompletionTokens;
+    } else if (typeof params.maxTokens === 'number') {
+      body.max_tokens = params.maxTokens;
+    }
+    const res = await fetch(params.url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.apiKey}`,
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    const latencyMs = Date.now() - started;
+
+    if (res.status === 401 || res.status === 403) {
+      return {ok: false, status: 'INVALID_KEY', httpStatus: res.status, errorMessage: `HTTP ${res.status} invalid key`, latencyMs};
+    }
+    if (res.status === 429) {
+      const retryAfterSeconds = parseRetryAfter(res.headers.get('retry-after')) ?? 60;
+      return {ok: false, status: 'RATE_LIMITED', httpStatus: 429, retryAfterSeconds, errorMessage: `Rate limited (${retryAfterSeconds}s)`, latencyMs};
+    }
+    if (res.status === 404) {
+      return {ok: false, status: 'MODEL_UNAVAILABLE', httpStatus: 404, errorMessage: 'Model not found (HTTP 404)', latencyMs};
+    }
+    if (!res.ok) {
+      let detail = '';
+      try {
+        const errJson = (await res.json()) as {error?: {message?: string} | string};
+        detail = typeof errJson?.error === 'string' ? errJson.error : errJson?.error?.message || '';
+      } catch {
+        // ignore parse failure
+      }
+      const msg = detail ? `HTTP ${res.status}: ${detail.slice(0, 100)}` : `HTTP ${res.status}`;
+      return {
+        ok: false,
+        status: res.status >= 400 && res.status < 500 && /deprecat|not.?found|does not exist/i.test(msg) ? 'MODEL_UNAVAILABLE' : 'ERROR',
+        httpStatus: res.status,
+        errorMessage: msg,
+        latencyMs,
+      };
+    }
+    const data = (await res.json()) as {choices?: Array<{message?: {content?: string}; text?: string}>};
+    const raw = data.choices?.[0]?.message?.content || data.choices?.[0]?.text || '';
+    const text = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+    if (!text) {
+      return {ok: false, status: 'ERROR', httpStatus: 200, errorMessage: 'Empty model output', latencyMs};
+    }
+    return {ok: true, text, status: 'OK', httpStatus: 200, latencyMs};
+  } catch (err) {
+    const latencyMs = Date.now() - started;
+    const isAbort = err instanceof Error && err.name === 'AbortError';
+    return {
+      ok: false,
+      status: isAbort ? 'TIMEOUT' : 'ERROR',
+      errorMessage: isAbort ? `Timeout after ${Math.round(params.timeoutMs / 1000)}s` : 'Network error',
+      latencyMs,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function callServerGeminiSingleModel(params: {
+  apiKey: string;
+  model: string;
+  systemPrompt: string;
+  userPrompt: string;
+  thinkingLevel?: 'minimal' | 'low' | 'medium';
+  maxOutputTokens?: number;
+  timeoutMs: number;
+}): Promise<RouterCallOutcome> {
+  const started = Date.now();
+  try {
+    const ai = new GoogleGenAI({
+      apiKey: params.apiKey,
+      httpOptions: {headers: {'User-Agent': 'aistudio-build'}},
+    });
+    const generationConfig: Record<string, unknown> = {};
+    if (params.thinkingLevel) {
+      // minimal is supported on gemini-helium & gemini-3.5-flash-lite; avoid on gemini-4-hydrogen
+      if (
+        params.thinkingLevel === 'minimal' &&
+        params.model !== 'gemini-helium' &&
+        params.model !== 'gemini-3.5-flash-lite'
+      ) {
+        generationConfig.thinking_level = 'low';
+      } else {
+        generationConfig.thinking_level = params.thinkingLevel;
+      }
+    }
+    if (typeof params.maxOutputTokens === 'number') {
+      generationConfig.max_output_tokens = params.maxOutputTokens;
+    }
+
+    const interaction = await withServerTimeout(
+      ai.interactions.create({
+        model: params.model,
+        input: params.userPrompt,
+        ...(params.systemPrompt ? {system_instruction: params.systemPrompt} : {}),
+        ...(Object.keys(generationConfig).length > 0 ? {generation_config: generationConfig} : {}),
+        store: false,
+      }),
+      params.timeoutMs
+    );
+    const text = (interaction.output_text || '').trim();
+    const latencyMs = Date.now() - started;
+    if (!text) {
+      return {ok: false, status: 'ERROR', httpStatus: 200, errorMessage: 'Empty model output', latencyMs};
+    }
+    return {ok: true, text, status: 'OK', httpStatus: 200, latencyMs};
+  } catch (err) {
+    const latencyMs = Date.now() - started;
+    const formatted = extractGenAiError(err, 'Gemini model error');
+    if (formatted.status === 401 || formatted.status === 403 || formatted.code === 'API_KEY_INVALID') {
+      return {ok: false, status: 'INVALID_KEY', httpStatus: formatted.status, errorMessage: formatted.message, latencyMs};
+    }
+    if (formatted.status === 429) {
+      return {ok: false, status: 'RATE_LIMITED', httpStatus: 429, retryAfterSeconds: 60, errorMessage: formatted.message, latencyMs};
+    }
+    if (formatted.status === 404) {
+      return {ok: false, status: 'MODEL_UNAVAILABLE', httpStatus: 404, errorMessage: formatted.message, latencyMs};
+    }
+    if (formatted.code === 'TIMEOUT' || formatted.status === 504) {
+      return {ok: false, status: 'TIMEOUT', httpStatus: 504, errorMessage: formatted.message, latencyMs};
+    }
+    return {ok: false, status: 'ERROR', httpStatus: formatted.status, errorMessage: formatted.message, latencyMs};
+  }
+}
+
+async function verifyServerProviderPool(
+  provider: RouterProviderId,
+  overrideApiKey?: string
+): Promise<RouterHealthResult[]> {
+  const results: RouterHealthResult[] = [];
+  if (provider === 'workers-ai') {
+    const hasAi = Boolean(process.env.CLOUDFLARE_AI_URL?.trim() || process.env.CLOUDFLARE_TRANSLATE_URL?.trim());
+    for (const model of ROUTER_WORKERS_AI_MODELS) {
+      if (!hasAi) {
+        results.push({provider, model, status: 'NOT_CONFIGURED', message: 'Not configured (Workers AI URL/binding unset)'});
+        continue;
+      }
+      const started = Date.now();
+      const text = await callServerCloudflareText('Reply with OK', 5);
+      const latencyMs = Date.now() - started;
+      results.push({
+        provider,
+        model,
+        status: text ? 'OK' : 'ERROR',
+        httpStatus: text ? 200 : 502,
+        latencyMs,
+        message: text ? 'Working' : 'Workers AI proxy returned empty/error',
+      });
+    }
+    return results;
+  }
+
+  const apiKey =
+    overrideApiKey?.trim() ||
+    (provider === 'cerebras'
+      ? process.env.CEREBRAS_API_KEY?.trim()
+      : provider === 'gemini'
+      ? process.env.GEMINI_API_KEY?.trim()
+      : process.env.GROQ_API_KEY?.trim()) ||
+    '';
+
+  const models =
+    provider === 'cerebras'
+      ? ROUTER_CEREBRAS_MODELS
+      : provider === 'gemini'
+      ? ROUTER_GEMINI_MODELS
+      : ROUTER_GROQ_MODELS;
+
+  if (!apiKey) {
+    for (const model of models) {
+      results.push({provider, model, status: 'NOT_CONFIGURED', message: 'Key not configured'});
+    }
+    return results;
+  }
+
+  let keyInvalid = false;
+  for (const model of models) {
+    if (keyInvalid) {
+      results.push({provider, model, status: 'INVALID_KEY', message: 'Skipped (provider key invalid)'});
+      continue;
+    }
+
+    let outcome: RouterCallOutcome;
+    if (provider === 'cerebras') {
+      outcome = await callServerOpenAIProvider({
+        url: 'https://api.cerebras.ai/v1/chat/completions',
+        apiKey,
+        model,
+        systemPrompt: '',
+        userPrompt: 'Reply with OK',
+        maxCompletionTokens: 5,
+        timeoutMs: 8000,
+      });
+    } else if (provider === 'groq') {
+      outcome = await callServerOpenAIProvider({
+        url: 'https://api.groq.com/openai/v1/chat/completions',
+        apiKey,
+        model,
+        systemPrompt: '',
+        userPrompt: 'Reply with OK',
+        maxTokens: 5,
+        timeoutMs: 8000,
+      });
+    } else {
+      outcome = await callServerGeminiSingleModel({
+        apiKey,
+        model,
+        systemPrompt: '',
+        userPrompt: 'Reply with OK',
+        thinkingLevel: 'minimal',
+        maxOutputTokens: model === 'gemini-helium' || model === 'gemini-3.5-flash-lite' ? 16 : 64,
+        timeoutMs: 8000,
+      });
+    }
+
+    if (outcome.status === 'INVALID_KEY') {
+      keyInvalid = true;
+    } else if (outcome.status === 'RATE_LIMITED' && !overrideApiKey) {
+      markModelCooldown(provider, model, outcome.retryAfterSeconds);
+    }
+
+    results.push({
+      provider,
+      model,
+      status: outcome.status,
+      httpStatus: outcome.httpStatus,
+      latencyMs: outcome.latencyMs,
+      retryAfterSeconds: outcome.retryAfterSeconds,
+      message: outcome.ok ? 'Working' : outcome.errorMessage,
+    });
+  }
+  return results;
+}
+
+// GET /api/health/providers — boolean secret availability ONLY (never returns values)
+app.get('/api/health/providers', (_req, res) => {
+  res.json({
+    ok: true,
+    configured: getConfiguredFlags(),
+    verifiedAt: serverVerifiedState?.verifiedAt ?? null,
+    results: serverVerifiedState?.results ?? [],
+    readyCount: serverVerifiedState
+      ? serverVerifiedState.results.filter((r) => r.status === 'OK').length
+      : 0,
+    totalCount: ROUTER_TOTAL_MODELS,
+  });
+});
+
+// POST /api/health/verify — live ping across every model in each configured single key (1/min throttle)
+app.post('/api/health/verify', async (req, res) => {
+  const adminToken = process.env.ADMIN_VERIFY_TOKEN?.trim();
+  if (adminToken) {
+    const provided = String(req.headers['x-admin-token'] || '');
+    if (!provided || !constantTimeTokenMatch(provided, adminToken)) {
+      res.status(401).json({error: 'Unauthorized verification token.'});
+      return;
+    }
+  }
+
+  const now = Date.now();
+  if (serverLastVerifyAt > 0 && now - serverLastVerifyAt < 60_000 && serverVerifiedState) {
+    const retryAfterSeconds = Math.ceil((60_000 - (now - serverLastVerifyAt)) / 1000);
+    res.json({
+      throttled: true,
+      retryAfterSeconds,
+      configured: getConfiguredFlags(),
+      verifiedAt: serverVerifiedState.verifiedAt,
+      results: serverVerifiedState.results,
+      readyCount: serverVerifiedState.results.filter((r) => r.status === 'OK').length,
+      totalCount: ROUTER_TOTAL_MODELS,
+    });
+    return;
+  }
+
+  serverLastVerifyAt = now;
+  const [cerebrasRes, geminiRes, groqRes, workersRes] = await Promise.all([
+    verifyServerProviderPool('cerebras'),
+    verifyServerProviderPool('gemini'),
+    verifyServerProviderPool('groq'),
+    verifyServerProviderPool('workers-ai'),
+  ]);
+
+  const allResults = [...cerebrasRes, ...geminiRes, ...groqRes, ...workersRes];
+  const unavailableModels: Record<string, boolean> = {};
+  const invalidProviders: Record<string, boolean> = {};
+  for (const r of allResults) {
+    if (r.status === 'MODEL_UNAVAILABLE') {
+      unavailableModels[`${r.provider}:${r.model}`] = true;
+    }
+    if (r.status === 'INVALID_KEY') {
+      invalidProviders[r.provider] = true;
+    }
+  }
+
+  serverVerifiedState = {
+    verifiedAt: new Date().toISOString(),
+    results: allResults,
+    unavailableModels,
+    invalidProviders,
+  };
+
+  res.json({
+    configured: getConfiguredFlags(),
+    verifiedAt: serverVerifiedState.verifiedAt,
+    results: allResults,
+    readyCount: allResults.filter((r) => r.status === 'OK').length,
+    totalCount: ROUTER_TOTAL_MODELS,
+  });
+});
+
+// POST /api/ai/test-byok — stateless single-key verification (never logged or stored)
+app.post('/api/ai/test-byok', async (req, res) => {
+  const rate = checkChatIpLimit(req);
+  if (!rate.allowed) {
+    res.status(429).json({error: 'Rate limit exceeded. Try again shortly.', retryAfterSeconds: rate.retryAfterSeconds});
+    return;
+  }
+
+  const provider = String(req.body?.provider || '');
+  const apiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
+  if (provider !== 'cerebras' && provider !== 'gemini' && provider !== 'groq') {
+    res.status(400).json({error: 'Unsupported provider.'});
+    return;
+  }
+  if (!apiKey || apiKey.length < 8 || apiKey.length > 512) {
+    res.status(400).json({error: 'Please enter a valid API key.'});
+    return;
+  }
+
+  const results = await verifyServerProviderPool(provider, apiKey);
+  res.json({
+    provider,
+    verifiedAt: new Date().toISOString(),
+    results,
+    readyCount: results.filter((r) => r.status === 'OK').length,
+    totalCount: results.length,
+  });
+});
+
+// Multi-turn Kitchen Chef Chat with 2-level Free-Tier Failover
+// Fast: Cerebras -> Gemini -> Groq -> Fallback Proxies (Qwen3 / Cloudflare AI / NVIDIA NIM)
+// Tamil / Sinhala / Multilingual / Deep Chef: Gemini -> Cerebras -> Groq -> Fallback Proxies
 app.post('/api/ai/chat', async (req, res) => {
-  const {messages = [], countryName = 'Sri Lanka'} = req.body ?? {};
+  const rate = checkChatIpLimit(req);
+  if (!rate.allowed) {
+    res.status(429).json({error: 'Rate limit exceeded (10 AI calls/minute).', retryAfterSeconds: rate.retryAfterSeconds});
+    return;
+  }
+
+  const {messages = [], countryName = 'Sri Lanka', languageCode = 'en', prompt: rawPrompt} = req.body ?? {};
   const lastMessages = Array.isArray(messages) ? messages.slice(-10) : [];
-  const transcript = lastMessages
-    .map((m: {role: string; text: string}) => `${m.role === 'user' ? 'Cook' : 'Chef'}: ${m.text}`)
-    .join('\n');
+  const transcript = (
+    typeof rawPrompt === 'string' && rawPrompt.trim()
+      ? rawPrompt.trim()
+      : lastMessages
+          .map((m: {role?: string; text?: string; content?: string}) => `${m.role === 'user' ? 'Cook' : 'Chef'}: ${m.text || m.content || ''}`)
+          .join('\n')
+  ).slice(0, 3500);
+
   const langRule = buildServerLanguageRule(req.body ?? {});
   const systemPrompt = `${langRule}\n\nYou are KitchenAI Chef, a warm, crisp cooking companion helping a home cook in ${countryName}. Reply concisely (2–4 short sentences or tight bullet steps). Always give safe food-handling advice for meat/poultry (74°C / 165°F). Suggest affordable local substitutions when relevant.`;
 
-  const effort = String(req.body?.aiEffort || '').toLowerCase();
-  const thinkingLevel = effort === 'deep' ? 'medium' : effort === 'balanced' ? 'low' : 'minimal';
+  const effort = String(req.body?.aiEffort || 'fast').toLowerCase();
+  const thinkingLevel: 'minimal' | 'low' | 'medium' =
+    effort === 'deep' ? 'medium' : effort === 'balanced' ? 'low' : 'minimal';
+  const queryText = transcript || 'Give me one quick weeknight dinner tip.';
 
-  try {
-    const ai = getAiClient();
-    const {interaction, modelUsed} = await runInteractionWithFastLiteFallback(ai, (model) => ({
-      model,
-      input: transcript || 'Give me one quick weeknight dinner tip.',
-      system_instruction: systemPrompt,
-      generation_config: {thinking_level: thinkingLevel},
-      store: false,
-    }));
+  const byokCerebras = String(req.headers['x-byok-cerebras'] || '').trim();
+  const byokGemini = String(req.headers['x-byok-gemini'] || '').trim();
+  const byokGroq = String(req.headers['x-byok-groq'] || '').trim();
+  const hasByok = Boolean(byokCerebras || byokGemini || byokGroq);
 
-    res.json({
-      reply: interaction.output_text?.trim() || 'Try seasoning in small layers and tasting as you cook.',
-      sources: [],
-      modelUsed,
-    });
-    return;
-  } catch (err) {
-    const formatted = extractGenAiError(err, 'Chef assistant unavailable.');
-    logRouteError('chat', formatted);
+  // 10-minute prompt cache (normalized language + effort + query hash)
+  const normalizedKey = crypto
+    .createHash('sha256')
+    .update(`${String(languageCode).toLowerCase()}|${effort}|${queryText.toLowerCase().replace(/\s+/g, ' ').trim()}`)
+    .digest('hex');
 
-    const qwenReply = await callServerCloudQwen(
-      [
-        {role: 'system', content: systemPrompt},
-        {role: 'user', content: transcript || 'Give me one quick weeknight dinner tip.'},
-      ],
-      effort === 'deep' ? 1000 : 600,
-      effort
-    );
-    if (qwenReply) {
-      res.json({reply: qwenReply.content, sources: [], modelUsed: qwenReply.model});
+  if (!hasByok) {
+    const cached = chatPromptCache.get(normalizedKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      res.json({
+        reply: cached.value.text,
+        text: cached.value.text,
+        providerUsed: cached.value.providerUsed,
+        modelUsed: cached.value.modelUsed,
+        cached: true,
+        triedCount: 0,
+        sources: [],
+      });
       return;
     }
-
-    const cfReply = await callServerCloudflareText(
-      `${systemPrompt}\n\n${transcript || 'Give me one quick weeknight dinner tip.'}`,
-      600
-    );
-    if (cfReply) {
-      res.json({reply: cfReply, sources: [], modelUsed: 'Cloudflare AI'});
-      return;
-    }
-
-    res.status(formatted.status).json({error: formatted.message});
+    if (cached) chatPromptCache.delete(normalizedKey);
   }
+
+  const writeCache = (text: string, providerUsed: string, modelUsed: string, triedCount: number) => {
+    if (hasByok) return;
+    if (chatPromptCache.size >= 100) {
+      const oldest = chatPromptCache.keys().next().value;
+      if (oldest) chatPromptCache.delete(oldest);
+    }
+    chatPromptCache.set(normalizedKey, {
+      value: {text, providerUsed, modelUsed, triedCount},
+      expiresAt: Date.now() + 600_000,
+    });
+  };
+
+  const providerOrder = getServerProviderOrder(String(languageCode), effort);
+  const providerKeys: Record<'cerebras' | 'gemini' | 'groq', string> = {
+    cerebras: byokCerebras || process.env.CEREBRAS_API_KEY?.trim() || '',
+    gemini: byokGemini || process.env.GEMINI_API_KEY?.trim() || '',
+    groq: byokGroq || process.env.GROQ_API_KEY?.trim() || '',
+  };
+
+  let triedCount = 0;
+  let lastError = 'No AI providers configured.';
+
+  for (const provider of providerOrder) {
+    const usingByok =
+      (provider === 'cerebras' && Boolean(byokCerebras)) ||
+      (provider === 'gemini' && Boolean(byokGemini)) ||
+      (provider === 'groq' && Boolean(byokGroq));
+
+    if (!usingByok && serverVerifiedState?.invalidProviders?.[provider]) continue;
+
+    if (provider === 'workers-ai') {
+      const qwenReply = await callServerCloudQwen(
+        [
+          {role: 'system', content: systemPrompt},
+          {role: 'user', content: queryText},
+        ],
+        effort === 'deep' ? 1000 : 600,
+        effort
+      );
+      if (qwenReply) {
+        triedCount++;
+        writeCache(qwenReply.content, 'qwen-cloud', qwenReply.model, triedCount);
+        res.json({
+          reply: qwenReply.content,
+          text: qwenReply.content,
+          providerUsed: 'qwen-cloud',
+          modelUsed: qwenReply.model,
+          cached: false,
+          triedCount,
+          sources: [],
+        });
+        return;
+      }
+
+      const cfReply = await callServerCloudflareText(`${systemPrompt}\n\n${queryText}`, 600);
+      if (cfReply) {
+        triedCount++;
+        writeCache(cfReply, 'workers-ai', 'cloudflare-workers-ai', triedCount);
+        res.json({
+          reply: cfReply,
+          text: cfReply,
+          providerUsed: 'workers-ai',
+          modelUsed: 'cloudflare-workers-ai',
+          cached: false,
+          triedCount,
+          sources: [],
+        });
+        return;
+      }
+      continue;
+    }
+
+    const apiKey = providerKeys[provider];
+    if (!apiKey) continue;
+
+    const models =
+      provider === 'cerebras'
+        ? ROUTER_CEREBRAS_MODELS
+        : provider === 'gemini'
+        ? ROUTER_GEMINI_MODELS
+        : ROUTER_GROQ_MODELS;
+
+    for (const model of models) {
+      if (!usingByok && serverVerifiedState?.unavailableModels?.[`${provider}:${model}`]) continue;
+      if (isModelCoolingDown(provider, model)) continue;
+
+      triedCount++;
+      let outcome: RouterCallOutcome;
+      if (provider === 'cerebras') {
+        outcome = await callServerOpenAIProvider({
+          url: 'https://api.cerebras.ai/v1/chat/completions',
+          apiKey,
+          model,
+          systemPrompt,
+          userPrompt: queryText,
+          maxCompletionTokens: getCerebrasTokenBudget(effort),
+          timeoutMs: 20_000,
+        });
+      } else if (provider === 'groq') {
+        outcome = await callServerOpenAIProvider({
+          url: 'https://api.groq.com/openai/v1/chat/completions',
+          apiKey,
+          model,
+          systemPrompt,
+          userPrompt: queryText,
+          maxTokens: effort === 'deep' ? 1600 : effort === 'balanced' ? 1000 : 600,
+          timeoutMs: 20_000,
+        });
+      } else {
+        outcome = await callServerGeminiSingleModel({
+          apiKey,
+          model,
+          systemPrompt,
+          userPrompt: queryText,
+          thinkingLevel,
+          timeoutMs: 20_000,
+        });
+      }
+
+      if (outcome.ok && outcome.text) {
+        writeCache(outcome.text, provider, model, triedCount);
+        res.json({
+          reply: outcome.text,
+          text: outcome.text,
+          providerUsed: provider,
+          modelUsed: model,
+          cached: false,
+          triedCount,
+          sources: [],
+        });
+        return;
+      }
+
+      lastError = `${provider}:${model} (${outcome.errorMessage || outcome.status})`;
+      if (outcome.status === 'INVALID_KEY') break;
+      if (
+        outcome.status === 'RATE_LIMITED' ||
+        (outcome.httpStatus && outcome.httpStatus >= 500) ||
+        outcome.status === 'TIMEOUT'
+      ) {
+        markModelCooldown(provider, model, outcome.retryAfterSeconds);
+      }
+    }
+  }
+
+  // Final optional NVIDIA NIM server proxy fallback
+  const nimKey = process.env.NVIDIA_NIM_API_KEY?.trim();
+  if (nimKey) {
+    const nimModel = process.env.NVIDIA_NIM_MODEL?.trim() || 'nvidia/nemotron-3.5-lightning-30b-a3b';
+    triedCount++;
+    const nimOutcome = await callServerOpenAIProvider({
+      url: 'https://integrate.api.nvidia.com/v1/chat/completions',
+      apiKey: nimKey,
+      model: nimModel,
+      systemPrompt,
+      userPrompt: queryText,
+      maxTokens: 700,
+      timeoutMs: 20_000,
+    });
+    if (nimOutcome.ok && nimOutcome.text) {
+      writeCache(nimOutcome.text, 'nvidia-nim', nimModel, triedCount);
+      res.json({
+        reply: nimOutcome.text,
+        text: nimOutcome.text,
+        providerUsed: 'nvidia-nim',
+        modelUsed: nimModel,
+        cached: false,
+        triedCount,
+        sources: [],
+      });
+      return;
+    }
+  }
+
+  res.status(triedCount === 0 ? 503 : 502).json({
+    error: lastError,
+    triedCount,
+  });
 });
 
 // 4. Text-to-Speech Step Read-Aloud (gemini-3.8-flash-lite-tts on v1beta, 30s timeout)
