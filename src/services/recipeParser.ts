@@ -1,5 +1,10 @@
 import {TASTE_MATCH_SWAPS} from '../data/substitutions';
 import {get3VideoTutorials} from './videoLinks';
+import {
+  AI_PROVIDER_TIMEOUT_MS,
+  TIMEOUT_USER_MESSAGE,
+  isAbortError,
+} from '../utils/safeFetch';
 import type {
   AIEngineTag,
   AllergyFlag,
@@ -10,7 +15,16 @@ import type {
   SpiceScaleMode,
 } from '../types/kitchen';
 
-const VALID_CUISINES: CuisineType[] = ['Sri Lankan', 'South Asian', 'Italian', 'Fusion'];
+const VALID_CUISINES: CuisineType[] = [
+  'Sri Lankan',
+  'Indian',
+  'South Asian',
+  'Italian',
+  'Fusion',
+  'Sweets',
+  'Cakes & Baking',
+  'Global',
+];
 const VALID_DIFFICULTIES = ['Easy', 'Medium', 'Chef'] as const;
 const VALID_SCALE_MODES: SpiceScaleMode[] = ['linear', 'spice', 'salt', 'fixed'];
 const VALID_CATEGORIES: Ingredient['category'][] = [
@@ -26,42 +40,84 @@ const VALID_CATEGORIES: Ingredient['category'][] = [
 const VALID_ALLERGY_FLAGS: AllergyFlag[] = ['dairy', 'gluten', 'nuts', 'egg', 'shellfish', 'soy'];
 const VALID_BALANCE = ['balanced', 'moderate', 'rich'] as const;
 
-export const PROVIDER_TIMEOUT_MS = 25000;
+export const PROVIDER_TIMEOUT_MS = AI_PROVIDER_TIMEOUT_MS;
 
 /**
  * Wraps an async operation in a strict AbortController timeout (default 25s).
+ * Supports optional external cancellation signal and always clears timers in finally.
  */
 export async function withAbortTimeout<T>(
   task: (signal: AbortSignal) => Promise<T>,
-  timeoutMs = PROVIDER_TIMEOUT_MS
+  timeoutMs = PROVIDER_TIMEOUT_MS,
+  externalSignal?: AbortSignal
 ): Promise<T> {
+  if (externalSignal?.aborted) {
+    const abortErr = new Error('Aborted');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
+
   const controller = new AbortController();
-  const seconds = Math.max(1, Math.round(timeoutMs / 1000));
-  const timer = setTimeout(
-    () => controller.abort(new Error(`Timeout after ${seconds}s`)),
-    timeoutMs
-  );
+  let timedOut = false;
+
+  const onExternalAbort = () => {
+    const abortErr = new Error('Aborted');
+    abortErr.name = 'AbortError';
+    controller.abort(abortErr);
+  };
+  if (externalSignal) {
+    externalSignal.addEventListener('abort', onExternalAbort, {once: true});
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    const timeoutErr = new Error(TIMEOUT_USER_MESSAGE);
+    timeoutErr.name = 'TimeoutError';
+    controller.abort(timeoutErr);
+  }, Math.max(100, timeoutMs));
+
   try {
     return await task(controller.signal);
+  } catch (err) {
+    if (externalSignal?.aborted && !timedOut) {
+      const abortErr = new Error('Aborted');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+    if (timedOut || isAbortError(err)) {
+      const timeoutErr = new Error(TIMEOUT_USER_MESSAGE);
+      timeoutErr.name = 'TimeoutError';
+      throw timeoutErr;
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
   }
 }
 
 /**
- * Strips <think>...</think> blocks, markdown code fences (```json ... ```),
+ * Strips <think>...</think> and <reasoning>...</reasoning> blocks, markdown code fences (```json ... ```),
  * and any surrounding prose before parsing a JSON object string.
  */
 export function stripModelArtifacts(raw: string): string {
   if (!raw || typeof raw !== 'string') return '';
 
-  // Remove closed <think>...</think> blocks (case-insensitive, multiline)
-  let cleaned = raw.replace(/<think>[\s\S]*?<\/think>/gi, '');
+  // Remove closed <think>...</think> and <reasoning>...</reasoning> blocks (case-insensitive, multiline)
+  let cleaned = raw
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<reasoning>[\s\S]*?<\/reasoning>/gi, '');
 
-  // If an unclosed <think> block ran out of tokens, drop everything from <think> onward
+  // If an unclosed <think> or <reasoning> block ran out of tokens, drop everything from that tag onward
   const unclosedThink = cleaned.search(/<think>/i);
   if (unclosedThink !== -1) {
     cleaned = cleaned.slice(0, unclosedThink);
+  }
+  const unclosedReasoning = cleaned.search(/<reasoning>/i);
+  if (unclosedReasoning !== -1) {
+    cleaned = cleaned.slice(0, unclosedReasoning);
   }
 
   // Strip ```json ... ``` or ``` ... ``` fences
@@ -75,6 +131,69 @@ export function stripModelArtifacts(raw: string): string {
   }
 
   return cleaned.trim();
+}
+
+/**
+ * Bulletproof helper to extract and parse JSON from AI model outputs:
+ * 1. Removes <think>...</think> and <reasoning>...</reasoning> blocks.
+ * 2. Strips markdown code fences (```json ... ``` or ``` ... ```).
+ * 3. Tries direct JSON.parse first.
+ * 4. If direct parse fails, extracts substring from first '{' to last '}' and parses again.
+ * 5. Returns null instead of throwing an uncaught error.
+ */
+export function extractAndParseJson<T = Record<string, unknown>>(rawText: unknown): T | null {
+  if (typeof rawText !== 'string' || !rawText.trim()) {
+    if (rawText && typeof rawText === 'object' && !Array.isArray(rawText)) {
+      return rawText as T;
+    }
+    return null;
+  }
+
+  // Remove closed <think> and <reasoning> blocks
+  let cleaned = rawText
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<reasoning>[\s\S]*?<\/reasoning>/gi, '');
+
+  // Drop unclosed <think> or <reasoning>
+  const unclosedThink = cleaned.search(/<think>/i);
+  if (unclosedThink !== -1) {
+    cleaned = cleaned.slice(0, unclosedThink);
+  }
+  const unclosedReasoning = cleaned.search(/<reasoning>/i);
+  if (unclosedReasoning !== -1) {
+    cleaned = cleaned.slice(0, unclosedReasoning);
+  }
+
+  // Strip markdown code fences
+  cleaned = cleaned.replace(/```(?:json)?\s*/gi, '').replace(/```/g, '').trim();
+  if (!cleaned) return null;
+
+  // Try direct parse first
+  try {
+    const direct = JSON.parse(cleaned);
+    if (direct && typeof direct === 'object') {
+      return direct as T;
+    }
+  } catch {
+    // continue to brace extraction
+  }
+
+  // Slices from first '{' to last '}'
+  const firstBrace = cleaned.indexOf('{');
+  const lastBrace = cleaned.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    const candidate = cleaned.slice(firstBrace, lastBrace + 1);
+    try {
+      const parsedCandidate = JSON.parse(candidate);
+      if (parsedCandidate && typeof parsedCandidate === 'object') {
+        return parsedCandidate as T;
+      }
+    } catch {
+      // return null below
+    }
+  }
+
+  return null;
 }
 
 function attachKnownSwaps(name: string) {
@@ -110,23 +229,11 @@ export function parseAndValidateRecipeDetailed(
   let parsed: Record<string, unknown> | null = null;
 
   if (typeof raw === 'string') {
-    const cleaned = stripModelArtifacts(raw);
-    if (!cleaned) {
-      return {recipe: null, error: 'Empty output after stripping <think> / prose'};
+    const candidate = extractAndParseJson<Record<string, unknown>>(raw);
+    if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
+      return {recipe: null, error: 'JSON parse error: invalid or incomplete JSON object'};
     }
-    try {
-      const candidate = JSON.parse(cleaned);
-      if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
-        parsed = candidate as Record<string, unknown>;
-      } else {
-        return {recipe: null, error: 'JSON parse error: root value is not an object'};
-      }
-    } catch (err) {
-      return {
-        recipe: null,
-        error: `JSON parse error (${err instanceof Error ? err.message : 'invalid JSON'})`,
-      };
-    }
+    parsed = candidate;
   } else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
     parsed = raw as Record<string, unknown>;
   }
@@ -182,8 +289,13 @@ function buildValidatedRecipeFromObject(
     .map((entry, idx): Ingredient | null => {
       if (!entry || typeof entry !== 'object') return null;
       const ing = entry as Record<string, unknown>;
-      const name = typeof ing.name === 'string' ? ing.name.trim() : '';
-      if (!name) return null;
+      const rawName =
+        typeof ing.name === 'string' && ing.name.trim()
+          ? ing.name.trim()
+          : typeof ing.item === 'string' && ing.item.trim()
+            ? ing.item.trim()
+            : '';
+      if (!rawName) return null;
 
       const scaleCandidate = String(ing.spiceScaleMode || 'linear');
       const spiceScaleMode: SpiceScaleMode = VALID_SCALE_MODES.includes(scaleCandidate as SpiceScaleMode)
@@ -203,15 +315,32 @@ function buildValidatedRecipeFromObject(
           )
         : [];
 
-      const qty = Number(ing.baseQuantity);
+      const rawAmount = ing.baseQuantity ?? ing.amount;
+      const parsedNum =
+        typeof rawAmount === 'number'
+          ? rawAmount
+          : typeof rawAmount === 'string'
+            ? Number.parseFloat(rawAmount.replace(/[^\d.]/g, ''))
+            : NaN;
+      const qty = Number.isFinite(parsedNum) && parsedNum > 0 ? parsedNum : 1;
+      const unitRaw = String(ing.unit || '').trim();
+      const isToTaste =
+        String(rawAmount ?? '').toLowerCase().includes('to taste') ||
+        unitRaw.toLowerCase().includes('to taste');
       const price = Number(ing.basePriceUSD);
-      const swaps = attachKnownSwaps(name);
+      const swaps = attachKnownSwaps(rawName);
+      const notes = typeof ing.notes === 'string' && ing.notes.trim() ? ing.notes.trim() : undefined;
 
       return {
         id: String(ing.id || `ing-${idx + 1}`).replace(/\s+/g, '-').toLowerCase(),
-        name,
-        baseQuantity: Number.isFinite(qty) && qty > 0 ? qty : 1,
-        unit: String(ing.unit || 'unit').trim() || 'unit',
+        name: rawName,
+        baseQuantity: qty,
+        amount:
+          typeof rawAmount === 'string' && rawAmount.trim()
+            ? rawAmount.trim()
+            : String(qty),
+        unit: isToTaste ? 'to taste' : unitRaw || 'unit',
+        notes,
         spiceScaleMode,
         category,
         basePriceUSD: Number.isFinite(price) && price > 0 ? Math.min(25, Math.max(0.1, price)) : 0.45,
@@ -231,11 +360,31 @@ function buildValidatedRecipeFromObject(
       const st = entry as Record<string, unknown>;
       const instruction = typeof st.instruction === 'string' ? st.instruction.trim() : '';
       if (!instruction) return null;
-      const dur = Number(st.durationSeconds);
+      const durSec = Number(st.durationSeconds);
+      const durMin = Number(st.durationMinutes);
+      const durationMinutes =
+        Number.isFinite(durMin) && durMin > 0
+          ? Math.round(durMin)
+          : Number.isFinite(durSec) && durSec > 0
+            ? Math.max(1, Math.round(durSec / 60))
+            : undefined;
+      const durationSeconds =
+        Number.isFinite(durSec) && durSec > 0
+          ? Math.round(durSec)
+          : durationMinutes
+            ? durationMinutes * 60
+            : undefined;
+      const heatRaw = String(st.heatLevel || '').trim();
+      const heatLevel: 'Low' | 'Medium' | 'High' | undefined =
+        heatRaw === 'Low' || heatRaw === 'Medium' || heatRaw === 'High'
+          ? heatRaw
+          : undefined;
       return {
-        index: idx + 1,
+        index: Math.max(1, Math.round(Number(st.stepNumber ?? st.index ?? idx + 1))),
         instruction,
-        durationSeconds: Number.isFinite(dur) && dur > 0 ? Math.round(dur) : undefined,
+        durationSeconds,
+        durationMinutes,
+        heatLevel,
         timerLabel: typeof st.timerLabel === 'string' && st.timerLabel.trim() ? st.timerLabel.trim() : undefined,
         tip: typeof st.tip === 'string' && st.tip.trim() ? st.tip.trim() : undefined,
         safetyNote:
@@ -281,6 +430,32 @@ function buildValidatedRecipeFromObject(
     alerts.push('Cook meat/poultry to an internal temperature of 74°C (165°F) before serving.');
   }
 
+  const equipment = Array.isArray(parsed.equipment)
+    ? parsed.equipment.filter((e): e is string => typeof e === 'string' && Boolean(e.trim()))
+    : undefined;
+  const chefTips = Array.isArray(parsed.chefTips)
+    ? parsed.chefTips.filter((t): t is string => typeof t === 'string' && Boolean(t.trim()))
+    : undefined;
+  const sourceTypeRaw = String(parsed.sourceType || '');
+  const sourceType: Recipe['sourceType'] =
+    sourceTypeRaw === 'db' || sourceTypeRaw === 'web' || sourceTypeRaw === 'ai'
+      ? sourceTypeRaw
+      : 'ai';
+  const imageUrl =
+    typeof parsed.imageUrl === 'string' && /^https?:\/\//i.test(parsed.imageUrl.trim())
+      ? parsed.imageUrl.trim()
+      : undefined;
+  const sourceUrl =
+    typeof parsed.sourceUrl === 'string' && /^https?:\/\//i.test(parsed.sourceUrl.trim())
+      ? parsed.sourceUrl.trim()
+      : undefined;
+  const category =
+    typeof parsed.category === 'string' && parsed.category.trim()
+      ? parsed.category.trim()
+      : cuisine === 'Sweets'
+        ? 'Sweets'
+        : undefined;
+
   return {
     id,
     title,
@@ -289,15 +464,28 @@ function buildValidatedRecipeFromObject(
       [opts.languageCode]: localizedTitle,
     },
     cuisine,
+    category,
     difficulty,
     prepMinutes: Math.max(1, Math.round(Number(parsed.prepMinutes) || 10)),
     cookMinutes: Math.max(1, Math.round(Number(parsed.cookMinutes) || 15)),
-    baseServings: Math.max(1, Math.round(Number(parsed.baseServings) || 2)),
+    baseServings: Math.max(1, Math.round(Number(parsed.servings ?? parsed.baseServings) || 2)),
     description:
       typeof parsed.description === 'string' && parsed.description.trim()
         ? parsed.description.trim()
         : `Home-cooked ${cuisine} dish tailored to your kitchen ingredients.`,
-    accentColor: cuisine === 'Italian' ? '#C05621' : cuisine === 'Fusion' ? '#F58220' : '#1B7A43',
+    accentColor:
+      cuisine === 'Italian'
+        ? '#C05621'
+        : cuisine === 'Sweets'
+          ? '#B45309'
+          : cuisine === 'Fusion'
+            ? '#F58220'
+            : '#1B7A43',
+    imageUrl,
+    sourceUrl,
+    sourceType,
+    equipment: equipment && equipment.length > 0 ? equipment : undefined,
+    chefTips: chefTips && chefTips.length > 0 ? chefTips : undefined,
     ingredients,
     steps,
     nutrition: {
@@ -324,7 +512,7 @@ function buildValidatedRecipeFromObject(
 
 /**
  * Shared concise recipe prompt used across cloud & local tiers so replies stay
- * under 900 tokens and parse deterministically.
+ * under 1100 tokens, stay authentic, and parse deterministically.
  */
 export function buildCompactRecipePrompt(params: {
   ingredients: string[];
@@ -337,11 +525,15 @@ export function buildCompactRecipePrompt(params: {
   noThinkPrefix?: boolean;
 }): string {
   const prefix = params.noThinkPrefix ? '/no_think\n' : '';
-  return `${prefix}Create ONE concise home-cooked recipe as valid JSON ONLY (no markdown fences, no commentary).
+  return `${prefix}Create ONE authentic home-cooked recipe as valid JSON ONLY (no markdown fences, no commentary).
 Ingredients available: ${params.ingredients.join(', ') || 'eggs, rice, garlic, onion'}.
-Extra request: ${String(params.freeText || '').slice(0, 200)}.
+Extra request: ${String(params.freeText || '').slice(0, 220)}.
 Cuisine: ${params.cuisine}. Fusion twist: ${params.inventFusion ? 'YES' : 'NO'}. Spice: ${params.spiceLevel}. Goal: ${params.mealGoal}.
-Language for localizedTitle/description/ingredients/steps: ${params.languageName} (keep "title" in clear English).
-Keep 5-8 ingredients and 4-6 short steps so JSON fits cleanly under 900 tokens. Set realistic basePriceUSD per ingredient for 2 servings (0.15-3.0). Include 74°C/165°F safetyNote if meat/poultry is used.
-Schema keys: title, localizedTitle, cuisine ("Sri Lankan"|"South Asian"|"Italian"|"Fusion"), difficulty ("Easy"|"Medium"|"Chef"), prepMinutes, cookMinutes, baseServings, description, ingredients ([{id,name,baseQuantity,unit,spiceScaleMode("linear"|"spice"|"salt"|"fixed"),category,basePriceUSD,allergyFlags,importedItalian}]), steps ([{index,instruction,durationSeconds,timerLabel,tip,safetyNote}]), nutrition ({calories,proteinG,carbsG,fatG,fiberG,oilLevel,sugarLevel}), safetyAlerts ([string]).`;
+AUTHENTICITY & PRECISION RULES:
+- For Sri Lankan or Indian dishes, NEVER Westernize (do NOT add random butter, heavy cream, cheddar, or olive oil unless traditionally authentic).
+- Compute ALL quantities in English digits with standard units (g, ml, tbsp, tsp, cup, °C) FIRST so measurements never scramble, and keep JSON keys and units in English.
+- Translate ONLY user-facing text fields (localizedTitle, description, ingredient notes, step instructions, chefTips) to ${params.languageName} (keep "title" in clear English).
+- Include 5-9 measured ingredients with exact numeric baseQuantity/amount and unit (exempt "to taste"), plus 4-7 numbered steps with heatLevel ("Low"|"Medium"|"High") and durationMinutes.
+- Include realistic basePriceUSD per ingredient for 2 servings (0.15-3.0) and a 74°C/165°F safetyNote if meat/poultry is used.
+Schema keys: title, localizedTitle, cuisine ("Sri Lankan"|"Indian"|"South Asian"|"Italian"|"Fusion"|"Sweets"|"Cakes & Baking"|"Global"), category, difficulty ("Easy"|"Medium"|"Chef"), servings, prepMinutes, cookMinutes, description, sourceType ("ai"), sourceUrl, imageUrl, equipment ([string]), chefTips ([string]), ingredients ([{id,name,item,baseQuantity,amount,unit,notes,spiceScaleMode("linear"|"spice"|"salt"|"fixed"),category,basePriceUSD,allergyFlags,importedItalian}]), steps ([{index,stepNumber,instruction,heatLevel("Low"|"Medium"|"High"),durationMinutes,durationSeconds,timerLabel,tip,safetyNote}]), nutrition ({calories,proteinG,carbsG,fatG,fiberG,oilLevel,sugarLevel}), safetyAlerts ([string]).`;
 }

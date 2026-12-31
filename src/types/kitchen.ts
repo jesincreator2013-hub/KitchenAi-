@@ -1,9 +1,11 @@
 export type CuisineType =
   | 'Sri Lankan'
+  | 'Indian'
   | 'South Asian'
   | 'Italian'
   | 'Fusion'
   | 'Cakes & Baking'
+  | 'Sweets'
   | 'Global';
 
 export type ContinentType =
@@ -94,12 +96,16 @@ export interface Ingredient {
   allergyFlags: AllergyFlag[];
   substitutions: SubstitutionOption[];
   importedItalian?: boolean;
+  amount?: string;
+  notes?: string;
 }
 
 export interface RecipeStep {
   index: number;
   instruction: string;
   durationSeconds?: number;
+  durationMinutes?: number;
+  heatLevel?: 'Low' | 'Medium' | 'High';
   timerLabel?: string;
   tip?: string;
   safetyNote?: string;
@@ -128,10 +134,13 @@ export interface RecipeVideoTutorial {
 
 export type AIEngineTag =
   | 'TheMealDB Live'
-  | 'Cerebras'
   | 'Helium'
+  | 'Gemini 4 Hydrogen'
   | 'Gemini 3 Flash'
   | 'Groq'
+  | 'SambaNova'
+  | 'Cohere'
+  | 'Mistral'
   | 'Qwen3 Cloud'
   | 'Cloudflare AI'
   | 'NVIDIA NIM'
@@ -162,11 +171,20 @@ export interface BakingTips {
   };
 }
 
+export type ConfidenceBadge = 'Verified Local DB' | 'Web Grounded' | 'AI Adapted';
+
+export interface SourceReference {
+  title: string;
+  url: string;
+  source: 'local-db' | 'themealdb' | 'wikipedia' | 'wikibooks' | 'web';
+}
+
 export interface Recipe {
   id: string;
   title: string;
   localizedTitles: Record<string, string>;
   cuisine: CuisineType;
+  category?: string;
   difficulty: 'Easy' | 'Medium' | 'Chef';
   prepMinutes: number;
   cookMinutes: number;
@@ -175,12 +193,15 @@ export interface Recipe {
   imageUrl?: string;
   accentColor: string;
   ingredients: Ingredient[];
+  equipment?: string[];
+  chefTips?: string[];
   steps: RecipeStep[];
   nutrition: NutritionProfile;
   videoTutorials: RecipeVideoTutorial[];
   tags: MealGoal[];
   confirmedCount: number;
   verifiedSource: 'starter' | 'ai-generated' | 'offline-composed';
+  sourceType?: 'db' | 'web' | 'ai';
   engineUsed?: AIEngineTag;
   safetyAlerts?: string[];
   bakingTips?: BakingTips;
@@ -188,6 +209,10 @@ export interface Recipe {
   continent?: ContinentType;
   regionLabel?: string;
   hasGeneratedPhoto?: boolean;
+  confidenceBadge?: ConfidenceBadge;
+  sourceUrl?: string;
+  sourceRefs?: SourceReference[];
+  heatLevel?: 'Low' | 'Medium' | 'High';
 }
 
 export interface CountryPricing {
@@ -228,7 +253,6 @@ export interface UserPreferences {
   mealGoal: MealGoal;
   aiEffort?: AIEffort;
   modelPreference?: string;
-  searchSourcePref?: 'auto' | 'cloud-sql' | 'supabase';
   reduceAnimations: boolean;
   customPrices: Record<string, number>;
   aiRuntimeMode: 'gemini-studio' | 'offline-deterministic';
@@ -335,6 +359,8 @@ export interface ChatMessage {
   timestamp: string;
   sources?: Array<{title?: string; url: string}>;
   modelUsed?: string;
+  retryText?: string;
+  isTimeout?: boolean;
 }
 
 export interface UILabels {

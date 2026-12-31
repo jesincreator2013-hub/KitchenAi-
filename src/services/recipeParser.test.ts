@@ -2,11 +2,45 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   PROVIDER_TIMEOUT_MS,
+  extractAndParseJson,
   parseAndValidateRecipe,
   parseAndValidateRecipeDetailed,
   stripModelArtifacts,
   withAbortTimeout,
 } from './recipeParser';
+
+test('extractAndParseJson strips <reasoning> and <think> tags, fences, and prose', () => {
+  const withReasoning = `<reasoning>
+1. We need fresh fish, boiled potatoes, green chillies, and breadcrumbs.
+2. Cutlets should be coated and shallow/deep fried until golden.
+</reasoning>
+Here is the requested authentic Sri Lankan fish cutlet recipe:
+\`\`\`json
+{
+  "title": "Authentic Sri Lankan Fish Cutlets",
+  "servings": 4,
+  "ingredients": ["canned mackerel", "potatoes", "onion", "chilli"]
+}
+\`\`\`
+Enjoy cooking!`;
+
+  const parsed = extractAndParseJson<{title: string; servings: number}>(withReasoning);
+  assert.ok(parsed);
+  assert.equal(parsed.title, 'Authentic Sri Lankan Fish Cutlets');
+  assert.equal(parsed.servings, 4);
+
+  // Direct prose without fences
+  const withProse = 'Sure! {"title":"Quick Fish Cutlet","cookMinutes":15} That is all.';
+  const parsedProse = extractAndParseJson<{title: string}>(withProse);
+  assert.ok(parsedProse);
+  assert.equal(parsedProse.title, 'Quick Fish Cutlet');
+
+  // Truncated / invalid input returns null instead of throwing
+  assert.equal(extractAndParseJson(''), null);
+  assert.equal(extractAndParseJson('not a json at all'), null);
+  assert.equal(extractAndParseJson('{ broken: json'), null);
+  assert.equal(extractAndParseJson('<reasoning>unclosed reasoning block'), null);
+});
 
 test('stripModelArtifacts removes <think> blocks, markdown fences, and stray prose', () => {
   const raw = `<think>
@@ -23,9 +57,9 @@ Enjoy!`;
   assert.equal(parsed.title, 'Egg Curry');
 });
 
-test('stripModelArtifacts handles unclosed <think> block cleanly', () => {
-  const raw = '<think>running out of tokens before closing tag';
-  assert.equal(stripModelArtifacts(raw), '');
+test('stripModelArtifacts handles unclosed <think> and <reasoning> blocks cleanly', () => {
+  assert.equal(stripModelArtifacts('<think>running out of tokens before closing tag'), '');
+  assert.equal(stripModelArtifacts('<reasoning>running out of tokens before closing tag'), '');
 });
 
 test('parseAndValidateRecipe rejects empty or incomplete JSON cleanly', () => {
@@ -93,8 +127,25 @@ test('withAbortTimeout aborts slow calls strictly after timeoutMs and defaults t
         new Promise((_resolve, reject) => {
           signal.addEventListener('abort', () => reject(new Error('aborted')));
         }),
-      60
+      100
     ),
-    /aborted/
+    (err: unknown) =>
+      err instanceof Error &&
+      err.name === 'TimeoutError' &&
+      err.message.includes('This took too long')
+  );
+
+  const externalController = new AbortController();
+  setTimeout(() => externalController.abort(), 30);
+  await assert.rejects(
+    withAbortTimeout(
+      (signal) =>
+        new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(new Error('aborted')));
+        }),
+      5000,
+      externalController.signal
+    ),
+    (err: unknown) => err instanceof Error && err.name === 'AbortError'
   );
 });

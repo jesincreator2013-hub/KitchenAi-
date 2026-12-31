@@ -102,30 +102,49 @@ export function CookbooksView({
     void loadOfflineLibrary();
   }, []);
 
+  const catalogReqRef = useRef(0);
+
   const loadOnlineCatalogs = async (searchText: string) => {
-    if (!isOnline) return;
+    if (!isOnline) {
+      setLoadingOnline(false);
+      return;
+    }
+    const reqId = ++catalogReqRef.current;
     setLoadingOnline(true);
     setGutendexError(null);
     setOpenLibError(null);
 
-    const [gutRes, olRes] = await Promise.all([
-      fetchGutendexCookbooks(searchText),
-      fetchOpenLibraryCookbooks(searchText),
-    ]);
+    try {
+      const [gutRes, olRes] = await Promise.all([
+        fetchGutendexCookbooks(searchText),
+        fetchOpenLibraryCookbooks(searchText),
+      ]);
 
-    setGutendexBooks(gutRes.books);
-    if (gutRes.error) setGutendexError(gutRes.error);
+      if (reqId !== catalogReqRef.current) return;
 
-    setOpenLibraryBooks(olRes.books);
-    if (olRes.error) setOpenLibError(olRes.error);
+      setGutendexBooks(gutRes.books);
+      if (gutRes.error) setGutendexError(gutRes.error);
 
-    setLoadingOnline(false);
+      setOpenLibraryBooks(olRes.books);
+      if (olRes.error) setOpenLibError(olRes.error);
+    } catch {
+      if (reqId === catalogReqRef.current) {
+        setGutendexError('Unable to load public catalogs right now.');
+      }
+    } finally {
+      if (reqId === catalogReqRef.current) {
+        setLoadingOnline(false);
+      }
+    }
   };
 
   useEffect(() => {
     if (isOnline) {
       void loadOnlineCatalogs('');
     }
+    return () => {
+      catalogReqRef.current++;
+    };
   }, [isOnline]);
 
   const handleSearchSubmit = (topicOverride?: string) => {

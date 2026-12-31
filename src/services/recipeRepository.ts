@@ -2,7 +2,11 @@ import {STARTER_RECIPES} from '../data/starterRecipes';
 import {BAKING_RECIPES} from '../data/bakingRecipes';
 import {TASTE_MATCH_SWAPS} from '../data/substitutions';
 import {get3VideoTutorials} from './videoLinks';
-import {withAbortTimeout} from './recipeParser';
+import {
+  FAST_LOOKUP_TIMEOUT_MS,
+  safeFetch,
+  safeFetchFastJson,
+} from '../utils/safeFetch';
 import type {ContinentType, CuisineType, Ingredient, MealGoal, Recipe} from '../types/kitchen';
 
 const CACHE_KEY = 'kitchenai_external_recipes_v1';
@@ -237,7 +241,7 @@ function writeExternalCache(recipes: Recipe[]): void {
 export async function listStarterRecipes(languageCode: string): Promise<Recipe[]> {
   const combined = [...STARTER_RECIPES, ...BAKING_RECIPES];
   return combined.map((recipe) => {
-    const localized = recipe.localizedTitles[languageCode] ?? recipe.title;
+    const localized = recipe.localizedTitles?.[languageCode] ?? recipe.title;
     return {
       ...recipe,
       videoTutorials: get3VideoTutorials(
@@ -245,7 +249,7 @@ export async function listStarterRecipes(languageCode: string): Promise<Recipe[]
         recipe.title,
         localized,
         languageCode,
-        recipe.videoTutorials.find((v) => v.embedYoutubeId)?.embedYoutubeId
+        (recipe.videoTutorials ?? []).find((v) => v.embedYoutubeId)?.embedYoutubeId
       ),
     };
   });
@@ -267,37 +271,41 @@ export interface TheMealDBSearchResult {
  */
 export async function searchTheMealDBLive(
   dishQuery: string,
-  languageCode: string
+  languageCode: string,
+  signal?: AbortSignal
 ): Promise<TheMealDBSearchResult> {
   const trimmed = dishQuery.trim();
   if (!trimmed) return {recipes: [], status: 400, error: 'Empty dish search query'};
+  if (signal?.aborted) return {recipes: [], status: 0};
 
-  try {
-    const q = encodeURIComponent(trimmed);
-    let httpStatus = 200;
-    const data = await withAbortTimeout(async (signal) => {
-      const res = await fetch(`${THEMEALDB_BASE}/search.php?s=${q}`, {signal});
-      httpStatus = res.status;
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status} from TheMealDB`);
-      }
-      return (await res.json()) as {meals: TheMealDBRawMeal[] | null};
-    }, 12000);
-
-    const mapped = (data.meals ?? [])
-      .slice(0, 12)
-      .map((m) => mapMealDbToRecipe(m, languageCode));
-    if (mapped.length > 0) {
-      writeExternalCache([...mapped, ...readExternalCache()]);
+  const q = encodeURIComponent(trimmed);
+  const res = await safeFetch<{meals: TheMealDBRawMeal[] | null}>(
+    `${THEMEALDB_BASE}/search.php?s=${q}`,
+    {
+      method: 'GET',
+      timeoutMs: FAST_LOOKUP_TIMEOUT_MS,
+      signal,
     }
-    return {recipes: mapped, status: httpStatus};
-  } catch (err) {
+  );
+
+  if (res.aborted) {
+    return {recipes: [], status: 0};
+  }
+  if (!res.ok || !res.data) {
     return {
       recipes: [],
-      status: 0,
-      error: err instanceof Error ? err.message : 'TheMealDB lookup failed',
+      status: res.status,
+      error: res.error || 'TheMealDB lookup failed',
     };
   }
+
+  const mapped = (res.data.meals ?? [])
+    .slice(0, 12)
+    .map((m) => mapMealDbToRecipe(m, languageCode));
+  if (mapped.length > 0) {
+    writeExternalCache([...mapped, ...readExternalCache()]);
+  }
+  return {recipes: mapped, status: res.status};
 }
 
 /**
@@ -323,16 +331,10 @@ export async function fetchTheMealDBCatalog(
 
     const areaLists = await Promise.all(
       areaUrls.map(async (url) => {
-        try {
-          const data = await withAbortTimeout(async (signal) => {
-            const res = await fetch(url, {signal});
-            if (!res.ok) return {meals: null};
-            return (await res.json()) as {meals: Array<{idMeal: string}> | null};
-          }, 6000);
-          return (data.meals ?? []).slice(0, limit).map((m) => m.idMeal);
-        } catch {
-          return [];
-        }
+        const data = await safeFetchFastJson<{meals: Array<{idMeal: string}> | null}>(url, {
+          timeoutMs: FAST_LOOKUP_TIMEOUT_MS,
+        });
+        return (data?.meals ?? []).slice(0, limit).map((m) => m.idMeal);
       })
     );
 
@@ -341,16 +343,11 @@ export async function fetchTheMealDBCatalog(
 
     const meals = await Promise.all(
       ids.map(async (idMeal) => {
-        try {
-          const data = await withAbortTimeout(async (signal) => {
-            const res = await fetch(`${THEMEALDB_BASE}/lookup.php?i=${encodeURIComponent(idMeal)}`, {signal});
-            if (!res.ok) return {meals: null};
-            return (await res.json()) as {meals: TheMealDBRawMeal[] | null};
-          }, 6000);
-          return data.meals?.[0] ?? null;
-        } catch {
-          return null;
-        }
+        const data = await safeFetchFastJson<{meals: TheMealDBRawMeal[] | null}>(
+          `${THEMEALDB_BASE}/lookup.php?i=${encodeURIComponent(idMeal)}`,
+          {timeoutMs: FAST_LOOKUP_TIMEOUT_MS}
+        );
+        return data?.meals?.[0] ?? null;
       })
     );
 
@@ -368,7 +365,7 @@ export async function fetchTheMealDBCatalog(
 }
 
 /**
- * Scalable Cloud CDN adapter (Cloudflare R2 / static JSON chunks supporting 200,000+ recipes).
+ * Optional static JSON recipe chunk adapter.
  * Only fetches when VITE_RECIPE_CLOUD_CDN_URL is configured.
  */
 export async function fetchCloudRecipeChunk(page = 1, cuisineSlug?: string): Promise<Recipe[]> {
@@ -379,11 +376,9 @@ export async function fetchCloudRecipeChunk(page = 1, cuisineSlug?: string): Pro
       ? `${cleanBase}/cuisines/${encodeURIComponent(cuisineSlug.toLowerCase())}.json`
       : `${cleanBase}/chunks/page-${String(page).padStart(3, '0')}.json`;
 
-    const data = await withAbortTimeout(async (signal) => {
-      const res = await fetch(targetUrl, {signal});
-      if (!res.ok) return [];
-      return (await res.json()) as Recipe[];
-    }, 6000);
+    const data = await safeFetchFastJson<Recipe[]>(targetUrl, {
+      timeoutMs: FAST_LOOKUP_TIMEOUT_MS,
+    });
 
     const valid = Array.isArray(data) ? data.map((r) => ({...r, externalSource: 'cloud-cdn' as const})) : [];
     if (valid.length > 0) writeExternalCache([...valid, ...readExternalCache()]);

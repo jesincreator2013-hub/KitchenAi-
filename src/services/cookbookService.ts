@@ -1,4 +1,5 @@
 import type {CookbookChapter, CookbookItem} from '../types/kitchen';
+import {FAST_LOOKUP_TIMEOUT_MS} from '../utils/safeFetch';
 
 const COOKBOOK_DB_NAME = 'kitchenai_cookbooks_v1';
 const COOKBOOK_STORE = 'books';
@@ -642,7 +643,7 @@ export async function fetchGutendexCookbooks(
     : baseUrl;
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 10000);
+  const timer = setTimeout(() => controller.abort(), FAST_LOOKUP_TIMEOUT_MS);
   try {
     const res = await fetch(url, {signal: controller.signal});
     if (!res.ok) {
@@ -691,7 +692,7 @@ export async function fetchGutendexCookbooks(
   } catch (err) {
     const msg =
       err instanceof Error && err.name === 'AbortError'
-        ? 'Gutendex catalog timed out (10s) — tap Retry or browse Classic & Open Library shelves.'
+        ? 'Gutendex catalog timed out (5s) — tap Retry or browse Classic & Open Library shelves.'
         : 'Gutendex archive temporarily unavailable.';
     return {books: [], error: msg};
   } finally {
@@ -707,7 +708,7 @@ export async function fetchOpenLibraryCookbooks(
   const url = `https://openlibrary.org/search.json?q=${encodeURIComponent(qParam)}&limit=16`;
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 10000);
+  const timer = setTimeout(() => controller.abort(), FAST_LOOKUP_TIMEOUT_MS);
   try {
     const res = await fetch(url, {signal: controller.signal});
     if (!res.ok) {
@@ -766,7 +767,7 @@ export async function loadBookChaptersOnDemand(book: CookbookItem): Promise<{
   if (targetUrl) {
     const isHtml = !book.readTextUrl && Boolean(book.readHtmlUrl);
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 14000);
+    const timer = setTimeout(() => controller.abort(), FAST_LOOKUP_TIMEOUT_MS);
     try {
       const proxyUrl = `/api/cookbooks/fetch?url=${encodeURIComponent(targetUrl)}`;
       const res = await fetch(proxyUrl, {signal: controller.signal});

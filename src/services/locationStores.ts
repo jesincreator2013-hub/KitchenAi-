@@ -1,3 +1,5 @@
+import { hasGeolocation, safeFetchJson, safeStorage } from '../utils/safeStorage';
+
 export interface StoreItem {
   id: string;
   name: string;
@@ -18,21 +20,20 @@ export interface UserLocation {
 const LOCATION_STORAGE_KEY = 'kitchenai_user_location_v1';
 
 export function getSavedLocation(): UserLocation | null {
-  try {
-    if (typeof localStorage === 'undefined') return null;
-    const raw = localStorage.getItem(LOCATION_STORAGE_KEY);
-    return raw ? JSON.parse(raw) : null;
-  } catch {
-    return null;
+  const saved = safeStorage.get<UserLocation | null>(LOCATION_STORAGE_KEY, null);
+  if (
+    saved &&
+    typeof saved.lat === 'number' &&
+    typeof saved.lng === 'number' &&
+    typeof saved.label === 'string'
+  ) {
+    return saved;
   }
+  return null;
 }
 
 export function saveUserLocation(loc: UserLocation): void {
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(LOCATION_STORAGE_KEY, JSON.stringify(loc));
-    }
-  } catch {}
+  safeStorage.set(LOCATION_STORAGE_KEY, loc);
 }
 
 function calculateHaversineDistance(lat1: number, lon1: number, lat2: number, lon2: number): string {
@@ -52,19 +53,23 @@ function calculateHaversineDistance(lat1: number, lon1: number, lat2: number, lo
 
 export async function getCurrentDevicePosition(): Promise<{ lat: number; lng: number }> {
   return new Promise((resolve, reject) => {
-    if (!navigator.geolocation) {
-      reject(new Error('Geolocation not supported'));
+    if (!hasGeolocation()) {
+      reject(new Error('Geolocation not supported in this browser'));
       return;
     }
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude });
-      },
-      (err) => {
-        reject(err);
-      },
-      { timeout: 10000, maximumAge: 60000, enableHighAccuracy: true }
-    );
+    try {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude });
+        },
+        (err) => {
+          reject(err);
+        },
+        { timeout: 10000, maximumAge: 60000, enableHighAccuracy: true }
+      );
+    } catch (err) {
+      reject(err instanceof Error ? err : new Error('Geolocation unavailable'));
+    }
   });
 }
 
@@ -84,52 +89,41 @@ export async function findNearbyStores(
   const apiKey = getGoogleMapsApiKey();
   const queryKeyword = category === 'equipment' ? 'kitchenware cookware appliance store' : 'supermarket grocery spice shop';
   const locationLabel = location.label || 'Nearby';
+  const isOnline = typeof navigator !== 'undefined' && navigator.onLine !== false;
 
   // If no Google Maps API key or offline, return zero-key smart fallback links
-  if (!apiKey || !navigator.onLine) {
+  if (!apiKey || !isOnline) {
     return getZeroKeyFallbackStores(locationLabel, category);
   }
 
-  try {
-    // Note: Due to CORS, client-side Places API (New) or Places Text Search needs to be handled via SDK or proxy.
-    // If direct fetch fails or returns error, fallback gracefully to zero-key search URLs.
-    const url = `https://maps.googleapis.com/maps/api/place/textsearch/json?query=${encodeURIComponent(
-      queryKeyword
-    )}&location=${location.lat},${location.lng}&radius=5000&key=${apiKey}`;
+  const url = `https://maps.googleapis.com/maps/api/place/textsearch/json?query=${encodeURIComponent(
+    queryKeyword
+  )}&location=${location.lat},${location.lng}&radius=5000&key=${apiKey}`;
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
-    const res = await fetch(url, { signal: controller.signal });
-    clearTimeout(timer);
-
-    if (!res.ok) throw new Error('Places API error');
-    const data = await res.json();
-    if (!data.results || data.results.length === 0) {
-      return getZeroKeyFallbackStores(locationLabel, category);
-    }
-
-    return data.results.slice(0, 6).map((place: any, index: number) => {
-      const pLat = place.geometry?.location?.lat || location.lat;
-      const pLng = place.geometry?.location?.lng || location.lng;
-      const dist = calculateHaversineDistance(location.lat, location.lng, pLat, pLng);
-      const mapsUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
-        place.name + ' ' + (place.formatted_address || locationLabel)
-      )}`;
-
-      return {
-        id: place.place_id || `store-${index}`,
-        name: place.name || 'Local Store',
-        address: place.formatted_address || locationLabel,
-        rating: place.rating,
-        openNow: place.opening_hours?.open_now,
-        distanceText: dist,
-        mapsUrl,
-        category: category === 'equipment' ? 'equipment' : 'ingredients',
-      };
-    });
-  } catch {
+  const result = await safeFetchJson<{ results?: Array<Record<string, any>> }>(url, { method: 'GET' }, 5000);
+  if (!result.ok || !Array.isArray(result.data?.results) || result.data.results.length === 0) {
     return getZeroKeyFallbackStores(locationLabel, category);
   }
+
+  return result.data.results.slice(0, 6).map((place, index) => {
+    const pLat = place.geometry?.location?.lat ?? location.lat;
+    const pLng = place.geometry?.location?.lng ?? location.lng;
+    const dist = calculateHaversineDistance(location.lat, location.lng, pLat, pLng);
+    const mapsUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+      `${place.name || 'Store'} ${place.formatted_address || locationLabel}`
+    )}`;
+
+    return {
+      id: place.place_id || `store-${index}`,
+      name: place.name || 'Local Store',
+      address: place.formatted_address || locationLabel,
+      rating: place.rating,
+      openNow: place.opening_hours?.open_now,
+      distanceText: dist,
+      mapsUrl,
+      category: category === 'equipment' ? 'equipment' : 'ingredients',
+    };
+  });
 }
 
 function getZeroKeyFallbackStores(locationLabel: string, category: 'ingredients' | 'equipment' | 'all'): StoreItem[] {

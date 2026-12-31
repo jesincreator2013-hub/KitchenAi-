@@ -185,33 +185,45 @@ export function groupVoicesByGender<T extends VoiceCandidate>(
  * that load voices asynchronously don't return empty or female-only index 0.
  */
 export function waitForSystemVoices(timeoutMs = 1200): Promise<SpeechSynthesisVoice[]> {
-  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+  try {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window) || !window.speechSynthesis) {
+      return Promise.resolve([]);
+    }
+    const existing = window.speechSynthesis.getVoices?.() ?? [];
+    if (existing.length > 0) return Promise.resolve(existing);
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        try {
+          resolve(window.speechSynthesis?.getVoices?.() ?? []);
+        } catch {
+          resolve([]);
+        }
+      };
+      const timer = window.setTimeout(finish, timeoutMs);
+      try {
+        const prev = window.speechSynthesis.onvoiceschanged;
+        window.speechSynthesis.onvoiceschanged = (ev) => {
+          if (typeof prev === 'function') {
+            try {
+              prev.call(window.speechSynthesis, ev);
+            } catch {
+              // ignore
+            }
+          }
+          finish();
+        };
+      } catch {
+        finish();
+      }
+    });
+  } catch {
     return Promise.resolve([]);
   }
-  const existing = window.speechSynthesis.getVoices?.() ?? [];
-  if (existing.length > 0) return Promise.resolve(existing);
-
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      window.clearTimeout(timer);
-      resolve(window.speechSynthesis.getVoices?.() ?? []);
-    };
-    const timer = window.setTimeout(finish, timeoutMs);
-    const prev = window.speechSynthesis.onvoiceschanged;
-    window.speechSynthesis.onvoiceschanged = (ev) => {
-      if (typeof prev === 'function') {
-        try {
-          prev.call(window.speechSynthesis, ev);
-        } catch {
-          // ignore
-        }
-      }
-      finish();
-    };
-  });
 }
 
 export interface ResolvedVoice<T extends VoiceCandidate = VoiceCandidate> {
@@ -421,12 +433,16 @@ export function stopBrowserTTS(): void {
   activePlaybackToken++;
   clearTimers();
   if (activeExternalAudio) {
-    activeExternalAudio.pause();
+    try {
+      activeExternalAudio.pause();
+    } catch {
+      // ignore
+    }
     activeExternalAudio = null;
   }
   if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
     try {
-      window.speechSynthesis.cancel();
+      window.speechSynthesis?.cancel();
     } catch {
       // ignore
     }

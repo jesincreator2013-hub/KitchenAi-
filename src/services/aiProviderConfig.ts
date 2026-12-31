@@ -1,6 +1,6 @@
 import type { AIEffort } from '../types/kitchen';
 
-export type ProviderId = 'cerebras' | 'gemini' | 'groq' | 'workers-ai';
+export type ProviderId = 'gemini' | 'groq' | 'sambanova' | 'cohere' | 'mistral';
 
 export type ModelHealthStatus =
   | 'OK'
@@ -22,11 +22,30 @@ export interface ModelHealthResult {
 }
 
 export interface ProviderHealthSnapshot {
+  db?: {
+    engine: 'sqlite' | 'indexeddb' | 'unavailable';
+    status: 'ready' | 'fallback';
+    recipeCount: number;
+    savedCount?: number;
+    courseDoneCount?: number;
+  };
+  webLookup?: {
+    themealdb: boolean;
+    wikipedia: boolean;
+    wikibooks: boolean;
+    tavily: boolean;
+    exa: boolean;
+    serper: boolean;
+  };
   configured: {
     GEMINI_API_KEY: boolean;
-    CEREBRAS_API_KEY: boolean;
     GROQ_API_KEY: boolean;
-    AI: boolean;
+    SAMBANOVA_API_KEY: boolean;
+    COHERE_API_KEY: boolean;
+    MISTRAL_API_KEY: boolean;
+    TAVILY_API_KEY?: boolean;
+    EXA_API_KEY?: boolean;
+    SERPER_API_KEY?: boolean;
     CLOUDFLARE_AI_URL?: boolean;
     NVIDIA_NIM_API_KEY?: boolean;
     QWEN_CLOUD_URL?: boolean;
@@ -40,15 +59,16 @@ export interface ProviderHealthSnapshot {
 export interface ProviderModelPool {
   provider: ProviderId;
   label: string;
+  secretName:
+    | 'GEMINI_API_KEY'
+    | 'GROQ_API_KEY'
+    | 'SAMBANOVA_API_KEY'
+    | 'COHERE_API_KEY'
+    | 'MISTRAL_API_KEY';
   models: string[];
   endpointLabel: string;
+  quotaNote: string;
 }
-
-export const CEREBRAS_MODELS = [
-  'qwen-3.8-27b',
-  'inkling-2-small',
-  'gpt-oss-120b',
-] as const;
 
 export const GEMINI_TEXT_MODELS = [
   'gemini-helium',
@@ -64,9 +84,19 @@ export const GROQ_MODELS = [
   'qwen/qwen3.8-27b',
 ] as const;
 
-export const WORKERS_AI_MODELS = [
-  '@cf/meta/llama-3.1-8b-instruct',
-  '@cf/meta/m2m100-1.2b',
+export const SAMBANOVA_MODELS = [
+  'Meta-Llama-3.3-70B-Instruct',
+  'Meta-Llama-3.1-8B-Instruct',
+] as const;
+
+export const COHERE_MODELS = [
+  'command-a-03-2025',
+  'command-r-plus',
+] as const;
+
+export const MISTRAL_MODELS = [
+  'mistral-small-latest',
+  'open-mistral-nemo',
 ] as const;
 
 /**
@@ -79,42 +109,53 @@ export const DEDICATED_TTS_MODELS = [
 
 export const PROVIDER_POOLS: ProviderModelPool[] = [
   {
-    provider: 'cerebras',
-    label: 'Cerebras',
-    models: [...CEREBRAS_MODELS],
-    endpointLabel: 'api.cerebras.ai',
-  },
-  {
     provider: 'gemini',
     label: 'Google AI Studio (Gemini)',
+    secretName: 'GEMINI_API_KEY',
     models: [...GEMINI_TEXT_MODELS],
     endpointLabel: 'generativelanguage.googleapis.com',
+    quotaNote: 'Default · free tier, no card',
   },
   {
     provider: 'groq',
     label: 'Groq',
+    secretName: 'GROQ_API_KEY',
     models: [...GROQ_MODELS],
-    endpointLabel: 'api.groq.com',
+    endpointLabel: 'api.groq.com/openai/v1',
+    quotaNote: 'Fast OpenAI-compatible · no card',
   },
   {
-    provider: 'workers-ai',
-    label: 'Cloudflare Workers AI',
-    models: [...WORKERS_AI_MODELS],
-    endpointLabel: 'Workers AI Binding',
+    provider: 'sambanova',
+    label: 'SambaNova Cloud',
+    secretName: 'SAMBANOVA_API_KEY',
+    models: [...SAMBANOVA_MODELS],
+    endpointLabel: 'api.sambanova.ai/v1',
+    quotaNote: '20 RPM / 20 req/day per model · dynamic check',
+  },
+  {
+    provider: 'cohere',
+    label: 'Cohere',
+    secretName: 'COHERE_API_KEY',
+    models: [...COHERE_MODELS],
+    endpointLabel: 'api.cohere.ai/compatibility/v1',
+    quotaNote: 'Trial key · 1,000 calls/month',
+  },
+  {
+    provider: 'mistral',
+    label: 'Mistral Free Mode',
+    secretName: 'MISTRAL_API_KEY',
+    models: [...MISTRAL_MODELS],
+    endpointLabel: 'api.mistral.ai/v1',
+    quotaNote: 'Free tier · no card',
   },
 ];
 
 export const ALL_TEXT_MODEL_COUNT =
-  CEREBRAS_MODELS.length +
   GEMINI_TEXT_MODELS.length +
   GROQ_MODELS.length +
-  WORKERS_AI_MODELS.length;
-
-export function getCerebrasMaxCompletionTokens(effort: AIEffort = 'fast'): number {
-  if (effort === 'deep') return 2048;
-  if (effort === 'balanced') return 1200;
-  return 600;
-}
+  SAMBANOVA_MODELS.length +
+  COHERE_MODELS.length +
+  MISTRAL_MODELS.length;
 
 export function getProviderOrderForRequest(
   languageCode: string | undefined,
@@ -128,7 +169,9 @@ export function getProviderOrderForRequest(
     (lang !== 'en' && !lang.startsWith('en-'));
 
   if (isMultilingualPriority) {
-    return ['gemini', 'cerebras', 'groq', 'workers-ai'];
+    // Tamil / Sinhala / Multilingual / Deep Chef
+    return ['gemini', 'cohere', 'groq', 'sambanova', 'mistral'];
   }
-  return ['cerebras', 'gemini', 'groq', 'workers-ai'];
+  // Fast Chat
+  return ['gemini', 'groq', 'mistral', 'sambanova', 'cohere'];
 }

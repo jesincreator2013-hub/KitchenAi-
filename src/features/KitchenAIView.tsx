@@ -37,6 +37,11 @@ import {
 import {customizeRecipeLocally} from '../services/recipeCustomizer';
 import {startVoiceListening, type VoiceListenSession} from '../services/voiceService';
 import {triggerHaptic} from '../platform/capacitorBridge';
+import {
+  isAbortError,
+  isTimeoutError,
+  TIMEOUT_USER_MESSAGE,
+} from '../utils/safeFetch';
 import type {
   AIEffort,
   ChatMessage,
@@ -71,7 +76,9 @@ const MAX_TIME_OPTIONS: Array<{value: MaxCookTime; label: string}> = [
 const CUISINE_OPTIONS: Array<CuisineType | 'All'> = [
   'All',
   'Sri Lankan',
+  'Indian',
   'South Asian',
+  'Sweets',
   'Italian',
   'Fusion',
   'Cakes & Baking',
@@ -126,9 +133,10 @@ interface KitchenAIViewProps {
 
 function loadAdvancedSettings(defaults: KitchenAdvancedSettings): KitchenAdvancedSettings {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY_ADVANCED);
+    const raw = typeof window !== 'undefined' ? window.localStorage.getItem(STORAGE_KEY_ADVANCED) : null;
     if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<KitchenAdvancedSettings>;
+    if (!parsed || typeof parsed !== 'object') return defaults;
     return {
       ...defaults,
       ...parsed,
@@ -293,10 +301,14 @@ export function KitchenAIView({
   const [justHappy, setJustHappy] = useState(false);
   const [progressMessage, setProgressMessage] = useState('Chef is writing your recipe...');
   const [notice, setNotice] = useState('');
+  const [generationError, setGenerationError] = useState('');
+  const [generationTimedOut, setGenerationTimedOut] = useState(false);
   const [listening, setListening] = useState(false);
   const [voiceNotice, setVoiceNotice] = useState('');
   const voiceRef = useRef<VoiceListenSession | null>(null);
   const drawerRef = useRef<HTMLElement | null>(null);
+  const generateAbortRef = useRef<AbortController | null>(null);
+  const chatAbortRef = useRef<AbortController | null>(null);
 
   // Subtle collapsible Chef Chat drawer (keeps Simple Prompt default calm & spacious)
   const [chatOpen, setChatOpen] = useState(false);
@@ -336,6 +348,8 @@ export function KitchenAIView({
     return () => {
       voiceRef.current?.stop();
       chatVoiceRef.current?.stop();
+      generateAbortRef.current?.abort();
+      chatAbortRef.current?.abort();
     };
   }, []);
 
@@ -433,77 +447,146 @@ export function KitchenAIView({
     }
   };
 
-  const handleGenerate = async () => {
-    if (loading) return;
+  const handleGenerate = async (overrideEffort?: AIEffort) => {
+    generateAbortRef.current?.abort();
+    const controller = new AbortController();
+    generateAbortRef.current = controller;
+
+    const effectiveEffort = overrideEffort ?? advanced.aiEffort;
+    if (overrideEffort) {
+      updateAdvanced({aiEffort: overrideEffort});
+      onUpdateAiEffort?.(overrideEffort);
+    }
+
     setLoading(true);
     setProgressMessage('Chef is writing your recipe...');
     setNotice('');
+    setGenerationError('');
+    setGenerationTimedOut(false);
     triggerHaptic('medium');
 
-    const merged = buildMergedRecipePrompt({
-      promptText,
-      activeCraving,
-      settings: advanced,
-      equipment,
-      country,
-    });
+    try {
+      const merged = buildMergedRecipePrompt({
+        promptText,
+        activeCraving,
+        settings: {...advanced, aiEffort: effectiveEffort},
+        equipment,
+        country,
+      });
 
-    const result = await generateKitchenRecipe({
-      ingredients: merged.ingredients,
-      freeText: merged.freeText,
-      dishQuery: promptText.trim(),
-      languageCode,
-      languageName: lang.englishName,
-      countryCode,
-      currencyCode: country.currencyCode,
-      cuisine: merged.cuisine,
-      spiceLevel: merged.spiceLevel,
-      mealGoal: merged.mealGoal,
-      inventFusion: merged.inventFusion,
-      runtimeMode: aiRuntimeMode,
-      aiEffort: advanced.aiEffort,
-      nvidiaModelId,
-      onProgress: (msg) => setProgressMessage(msg),
-    });
+      const result = await generateKitchenRecipe({
+        ingredients: merged.ingredients,
+        freeText: merged.freeText,
+        dishQuery: promptText.trim(),
+        languageCode,
+        languageName: lang.englishName,
+        countryCode,
+        currencyCode: country.currencyCode,
+        cuisine: merged.cuisine,
+        spiceLevel: merged.spiceLevel,
+        mealGoal: merged.mealGoal,
+        inventFusion: merged.inventFusion,
+        runtimeMode: aiRuntimeMode,
+        aiEffort: effectiveEffort === 'deep' ? 'deep' : 'balanced',
+        nvidiaModelId,
+        signal: controller.signal,
+        onProgress: (msg) => {
+          if (!controller.signal.aborted) setProgressMessage(msg);
+        },
+      });
 
-    let finalRecipe = result.recipe;
-    if (advanced.onePotOnly) {
-      finalRecipe = customizeRecipeLocally(
-        finalRecipe,
-        'Cook it in one pot / rice cooker',
-        merged.effectiveEquipment
-      ).recipe;
+      if (result.aborted || controller.signal.aborted) {
+        return;
+      }
+
+      if (result.failed || !result.recipe) {
+        const timedOut = Boolean(result.timedOut) || isTimeoutError(result.error);
+        setGenerationTimedOut(timedOut);
+        setGenerationError(
+          timedOut
+            ? TIMEOUT_USER_MESSAGE
+            : result.error || 'Could not generate a verified recipe right now. Please tap Retry.'
+        );
+        return;
+      }
+
+      let finalRecipe = result.recipe;
+      if (advanced.onePotOnly) {
+        finalRecipe = customizeRecipeLocally(
+          finalRecipe,
+          'Cook it in one pot / rice cooker',
+          merged.effectiveEquipment
+        ).recipe;
+      }
+      const eqAdapted = adaptRecipeForEquipment(finalRecipe, merged.effectiveEquipment);
+
+      setJustHappy(true);
+      window.setTimeout(() => setJustHappy(false), 2200);
+      const eqNote =
+        eqAdapted.notes.length > 0
+          ? ` · Adapted ${eqAdapted.notes.length} step(s) for your equipment`
+          : '';
+      setNotice(
+        result.notice
+          ? `${result.engineUsed}: ${result.notice}${eqNote}`
+          : `Ready via ${result.engineUsed}${eqNote}`
+      );
+      onSaveGenerated(eqAdapted.recipe);
+      onOpenRecipe(eqAdapted.recipe, merged.servings);
+    } catch (err) {
+      if (isAbortError(err) || controller.signal.aborted) {
+        return;
+      }
+      const timedOut = isTimeoutError(err);
+      setGenerationTimedOut(timedOut);
+      setGenerationError(
+        timedOut
+          ? TIMEOUT_USER_MESSAGE
+          : err instanceof Error
+            ? err.message
+            : 'Could not generate a verified recipe right now. Please tap Retry.'
+      );
+    } finally {
+      if (generateAbortRef.current === controller) {
+        setLoading(false);
+      }
     }
-    const eqAdapted = adaptRecipeForEquipment(finalRecipe, merged.effectiveEquipment);
-
-    setLoading(false);
-    setJustHappy(true);
-    window.setTimeout(() => setJustHappy(false), 2200);
-    const eqNote =
-      eqAdapted.notes.length > 0
-        ? ` · Adapted ${eqAdapted.notes.length} step(s) for your equipment`
-        : '';
-    setNotice(
-      result.notice
-        ? `${result.engineUsed}: ${result.notice}${eqNote}`
-        : `Ready via ${result.engineUsed}${eqNote}`
-    );
-    onSaveGenerated(eqAdapted.recipe);
-    onOpenRecipe(eqAdapted.recipe, merged.servings);
   };
 
-  const handleSendChat = async () => {
-    const trimmed = chatInput.trim();
-    if (!trimmed || chatLoading) return;
-    const userMsg: ChatMessage = {
-      id: `u-${Date.now()}`,
-      role: 'user',
-      text: trimmed,
-      timestamp: new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}),
-    };
-    const nextHistory = [...chatMessages, userMsg];
+  const handleSendChat = async (retryText?: string, overrideEffort?: AIEffort) => {
+    const trimmed = (retryText ?? chatInput).trim();
+    if (!trimmed) return;
+
+    chatAbortRef.current?.abort();
+    const controller = new AbortController();
+    chatAbortRef.current = controller;
+
+    const effectiveEffort = overrideEffort ?? advanced.aiEffort;
+    if (overrideEffort) {
+      updateAdvanced({aiEffort: overrideEffort});
+      onUpdateAiEffort?.(overrideEffort);
+    }
+
+    const baseMessages = retryText
+      ? chatMessages.filter((m) => !m.isTimeout)
+      : chatMessages;
+
+    const nextHistory: ChatMessage[] = retryText
+      ? baseMessages
+      : [
+          ...baseMessages,
+          {
+            id: `u-${Date.now()}`,
+            role: 'user',
+            text: trimmed,
+            timestamp: new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}),
+          },
+        ];
+
+    if (!retryText) {
+      setChatInput('');
+    }
     setChatMessages(nextHistory);
-    setChatInput('');
     setChatLoading(true);
     try {
       const data = await sendChefChat(
@@ -512,8 +595,10 @@ export function KitchenAIView({
         country.countryName,
         false,
         languageCode,
-        advanced.aiEffort
+        effectiveEffort,
+        controller.signal
       );
+      if (controller.signal.aborted) return;
       setChatMessages((prev) => [
         ...prev,
         {
@@ -526,20 +611,29 @@ export function KitchenAIView({
         },
       ]);
     } catch (err) {
+      if (isAbortError(err) || controller.signal.aborted) {
+        return;
+      }
+      const timedOut = isTimeoutError(err);
       setChatMessages((prev) => [
         ...prev,
         {
           id: `err-${Date.now()}`,
           role: 'assistant',
-          text:
-            err instanceof Error
+          text: timedOut
+            ? TIMEOUT_USER_MESSAGE
+            : err instanceof Error
               ? err.message
               : 'Chef chat is offline right now — use Generate Recipe above for instant offline recipes.',
           timestamp: 'Now',
+          retryText: trimmed,
+          isTimeout: timedOut,
         },
       ]);
     } finally {
-      setChatLoading(false);
+      if (chatAbortRef.current === controller) {
+        setChatLoading(false);
+      }
     }
   };
 
@@ -734,8 +828,36 @@ export function KitchenAIView({
         )}
       </motion.button>
 
-      {notice && (
+      {notice && !generationError && (
         <p className="text-center text-xs font-medium text-[#1B7A43]">{notice}</p>
+      )}
+
+      {generationError && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#FECACA] bg-[#FEF2F2] px-4 py-3 text-xs text-[#991B1B]"
+        >
+          <p className="flex-1 min-w-[200px] leading-relaxed font-medium">{generationError}</p>
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            {(generationTimedOut || advanced.aiEffort !== 'fast') && (
+              <button
+                type="button"
+                onClick={() => void handleGenerate('fast')}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[#DC2626]/30 bg-white px-3 py-2 text-xs font-bold text-[#991B1B] transition hover:bg-[#FEE2E2]"
+              >
+                <span>Switch to Fast</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void handleGenerate()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#DC2626] px-3.5 py-2 text-xs font-bold text-white transition hover:bg-[#B91C1C]"
+            >
+              <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Retry</span>
+            </button>
+          </div>
+        </div>
       )}
 
       {/* Subtle Toggle Pill for Layer 2: Advanced Settings */}
@@ -1231,6 +1353,27 @@ export function KitchenAIView({
                     }`}
                   >
                     <p>{msg.text}</p>
+                    {msg.retryText && (
+                      <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleSendChat(msg.retryText)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-[#1B7A43] px-2.5 py-1 text-xs font-bold text-white transition hover:bg-[#156336]"
+                        >
+                          <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                          <span>Retry</span>
+                        </button>
+                        {(msg.isTimeout || advanced.aiEffort !== 'fast') && (
+                          <button
+                            type="button"
+                            onClick={() => void handleSendChat(msg.retryText, 'fast')}
+                            className="inline-flex items-center gap-1 rounded-lg border border-[#1B7A43]/30 bg-white px-2.5 py-1 text-xs font-bold text-[#1B7A43] transition hover:bg-[#ECFDF5]"
+                          >
+                            <span>Switch to Fast</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
                     {msg.sources && msg.sources.length > 0 && (
                       <div className="mt-2 space-y-1 border-t border-[#EFE6D5] pt-2 text-[11px]">
                         {msg.sources.map((src, i) => (

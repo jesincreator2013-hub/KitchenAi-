@@ -1,4 +1,5 @@
 import {withAbortTimeout} from './recipeParser';
+import {buildLanguageSystemInstruction, resolveLanguageSpec} from './aiAdapter';
 import type {CourseDay, CourseQuiz, CourseSceneAction, CourseStepAction} from '../types/kitchen';
 
 /**
@@ -208,7 +209,6 @@ export async function translateCourseDayOnDemand(
   }
 
   try {
-    const {buildLanguageSystemInstruction, resolveLanguageSpec} = await import('./aiAdapter');
     const langSpec = resolveLanguageSpec(languageCode, languageName);
     const systemInstruction = buildLanguageSystemInstruction(langSpec);
     const data = await withAbortTimeout(async (signal) => {
@@ -225,6 +225,8 @@ export async function translateCourseDayOnDemand(
         signal,
       });
       if (!res.ok) return null;
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (!ct.includes('application/json')) return null;
       return (await res.json()) as {lesson?: TranslatedCoursePayload};
     }, 30000);
 

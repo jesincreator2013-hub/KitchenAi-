@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """
 KitchenAI — Standalone Live API Key & Model Health Checker
-Tests strictly 1 API key per provider across all free-tier models:
-  - Cerebras (CEREBRAS_API_KEY)
+Tests strictly 1 API key per no-credit-card provider:
   - Google AI Studio / Gemini (GEMINI_API_KEY)
   - Groq (GROQ_API_KEY)
+  - SambaNova Cloud (SAMBANOVA_API_KEY)
+  - Cohere (COHERE_API_KEY)
+  - Mistral Free Mode (MISTRAL_API_KEY)
 
-No OpenRouter integration. Never prints API key values.
-Uses Python standard library only (zero pip installs required).
-
+Never prints API key values. Uses Python standard library only.
 Usage:
     python3 verify_keys.py
 """
@@ -23,12 +23,6 @@ import urllib.request
 
 TIMEOUT_SECONDS = 8
 
-CEREBRAS_MODELS = [
-    "qwen-3.8-27b",
-    "inkling-2-small",
-    "gpt-oss-120b",
-]
-
 GEMINI_MODELS = [
     "gemini-helium",
     "gemini-4-hydrogen",
@@ -41,6 +35,21 @@ GROQ_MODELS = [
     "openai/gpt-oss-120b",
     "openai/gpt-oss-20b",
     "qwen/qwen3.8-27b",
+]
+
+SAMBANOVA_MODELS = [
+    "Meta-Llama-3.3-70B-Instruct",
+    "Meta-Llama-3.1-8B-Instruct",
+]
+
+COHERE_MODELS = [
+    "command-a-03-2025",
+    "command-r-plus",
+]
+
+MISTRAL_MODELS = [
+    "mistral-small-latest",
+    "open-mistral-nemo",
 ]
 
 
@@ -119,7 +128,7 @@ def classify_response(status: int, body: str, headers: dict, err_msg: str | None
         return "FAIL", "Invalid JSON response"
 
 
-def test_openai_provider(provider: str, url: str, api_key: str, models: list[str], use_max_completion: bool):
+def test_openai_provider(provider: str, url: str, api_key: str, models: list[str]):
     rows = []
     if not api_key:
         for model in models:
@@ -134,16 +143,12 @@ def test_openai_provider(provider: str, url: str, api_key: str, models: list[str
         payload = {
             "model": model,
             "messages": [{"role": "user", "content": "Reply with OK"}],
+            "max_tokens": 5,
         }
-        if use_max_completion:
-            payload["max_completion_tokens"] = 5
-        else:
-            payload["max_tokens"] = 5
-
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
-            "User-Agent": "KitchenAI-KeyVerifier/1.0",
+            "User-Agent": "KitchenAI-KeyVerifier/2.0",
         }
         status, body, resp_headers, ms, err_msg = post_json(url, headers, payload)
         verdict, note = classify_response(
@@ -183,7 +188,7 @@ def test_gemini_provider(api_key: str):
         headers = {
             "Content-Type": "application/json",
             "x-goog-api-key": api_key,
-            "User-Agent": "KitchenAI-KeyVerifier/1.0",
+            "User-Agent": "KitchenAI-KeyVerifier/2.0",
         }
         status, body, resp_headers, ms, err_msg = post_json(url, headers, payload)
         verdict, note = classify_response(
@@ -204,40 +209,50 @@ def test_gemini_provider(api_key: str):
 
 def main() -> int:
     load_dotenv(".env")
-    cerebras_key = os.environ.get("CEREBRAS_API_KEY", "").strip()
-    gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    groq_key = os.environ.get("GROQ_API_KEY", "").strip()
-
     rows = []
-    rows.extend(
-        test_openai_provider(
-            "Cerebras",
-            "https://api.cerebras.ai/v1/chat/completions",
-            cerebras_key,
-            CEREBRAS_MODELS,
-            use_max_completion=True,
-        )
-    )
-    rows.extend(test_gemini_provider(gemini_key))
+    rows.extend(test_gemini_provider(os.environ.get("GEMINI_API_KEY", "").strip()))
     rows.extend(
         test_openai_provider(
             "Groq",
             "https://api.groq.com/openai/v1/chat/completions",
-            groq_key,
+            os.environ.get("GROQ_API_KEY", "").strip(),
             GROQ_MODELS,
-            use_max_completion=False,
+        )
+    )
+    rows.extend(
+        test_openai_provider(
+            "SambaNova",
+            "https://api.sambanova.ai/v1/chat/completions",
+            os.environ.get("SAMBANOVA_API_KEY", "").strip(),
+            SAMBANOVA_MODELS,
+        )
+    )
+    rows.extend(
+        test_openai_provider(
+            "Cohere",
+            "https://api.cohere.ai/compatibility/v1/chat/completions",
+            os.environ.get("COHERE_API_KEY", "").strip(),
+            COHERE_MODELS,
+        )
+    )
+    rows.extend(
+        test_openai_provider(
+            "Mistral",
+            "https://api.mistral.ai/v1/chat/completions",
+            os.environ.get("MISTRAL_API_KEY", "").strip(),
+            MISTRAL_MODELS,
         )
     )
 
     print()
-    print(f"{'PROVIDER':<10} {'MODEL':<26} {'STATUS':<18} {'LATENCY':<9} NOTE")
-    print("-" * 88)
+    print(f"{'PROVIDER':<11} {'MODEL':<28} {'STATUS':<18} {'LATENCY':<9} NOTE")
+    print("-" * 92)
     passed = 0
     for provider, model, verdict, latency, note in rows:
         if verdict == "PASS":
             passed += 1
-        print(f"{provider:<10} {model:<26} {verdict:<18} {latency:<9} {note}")
-    print("-" * 88)
+        print(f"{provider:<11} {model:<28} {verdict:<18} {latency:<9} {note}")
+    print("-" * 92)
     print(f"Summary: {passed}/{len(rows)} models passed live ping (keys never printed).")
     print()
     return 0 if passed > 0 else 1

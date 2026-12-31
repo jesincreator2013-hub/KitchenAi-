@@ -4,7 +4,7 @@ import type {ContinentType, Recipe} from '../types/kitchen';
 export interface EcosystemRecipePack {
   id: string;
   title: string;
-  source: 'cloudflare-r2' | 'huggingface';
+  source: 'open-catalog' | 'huggingface';
   continent: ContinentType | 'Global';
   estimatedRecipes: number;
   chunkPath: string;
@@ -23,7 +23,7 @@ export function getEcosystemRecipePacks(): EcosystemRecipePack[] {
     {
       id: 'pack-asia',
       title: 'Asia Heritage Pack',
-      source: 'cloudflare-r2',
+      source: 'open-catalog',
       continent: 'Asia',
       estimatedRecipes: 48000,
       chunkPath: '/cuisines/asia.json',
@@ -32,7 +32,7 @@ export function getEcosystemRecipePacks(): EcosystemRecipePack[] {
     {
       id: 'pack-europe',
       title: 'Europe Pantry Pack',
-      source: 'cloudflare-r2',
+      source: 'open-catalog',
       continent: 'Europe',
       estimatedRecipes: 52000,
       chunkPath: '/cuisines/europe.json',

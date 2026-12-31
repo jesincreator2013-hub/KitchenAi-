@@ -62,7 +62,7 @@ export async function translateLive(text: string, targetLang: LanguageEntry): Pr
           }),
         30000
       );
-      if (res.ok) {
+      if (res.ok && (res.headers.get('content-type') || '').toLowerCase().includes('application/json')) {
         const data = (await res.json()) as {
           translation?: string;
           translatedText?: string;
@@ -103,7 +103,7 @@ export async function translateLive(text: string, targetLang: LanguageEntry): Pr
           }),
         30000
       );
-      if (res.ok) {
+      if (res.ok && (res.headers.get('content-type') || '').toLowerCase().includes('application/json')) {
         const data = (await res.json()) as {
           configured?: boolean;
           translation?: string;

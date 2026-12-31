@@ -68,19 +68,23 @@ export function RescueSolverModal({
   };
 
   const handleSolveCustom = async () => {
+    if (solving) return;
     const problem = customText.trim() || builtIn.title;
     setSolving(true);
     triggerHaptic('medium');
-    const result = await solveRescueProblem({
-      problemText: problem,
-      languageCode,
-      languageName: lang.englishName,
-      imageBase64: photoBase64,
-      mimeType: 'image/jpeg',
-      aiEffort,
-    });
-    setAiFix(result);
-    setSolving(false);
+    try {
+      const result = await solveRescueProblem({
+        problemText: problem,
+        languageCode,
+        languageName: lang.englishName,
+        imageBase64: photoBase64,
+        mimeType: 'image/jpeg',
+        aiEffort,
+      });
+      setAiFix(result);
+    } finally {
+      setSolving(false);
+    }
   };
 
   const display = aiFix ?? {

@@ -1,6 +1,7 @@
 import { getSpeechBcp47Tag } from '../data/languages';
 import { classifyVoiceGender, waitForSystemVoices } from './voiceService';
 import { getKokoroState, kokoroSpeak } from './kokoroService';
+import { hasSpeechSynthesis, safeFetchJson } from '../utils/safeStorage';
 import type { VoicePersona } from '../types/kitchen';
 
 export type TTSEngineMode = 'auto' | 'gemini' | 'kokoro' | 'device';
@@ -30,13 +31,17 @@ export function stopAllSpeech(): void {
     try {
       currentAudioElement.pause();
       currentAudioElement.currentTime = 0;
-    } catch {}
+    } catch {
+      // ignore
+    }
     currentAudioElement = null;
   }
-  if (typeof window !== 'undefined' && window.speechSynthesis) {
+  if (hasSpeechSynthesis()) {
     try {
       window.speechSynthesis.cancel();
-    } catch {}
+    } catch {
+      // ignore
+    }
   }
   currentUtterance = null;
 }
@@ -51,7 +56,7 @@ export async function speakText(text: string, options: TTSOptions = {}): Promise
   const langCode = options.languageCode || 'en';
   const rate = options.rate || 1;
 
-  const isOnline = typeof navigator !== 'undefined' && navigator.onLine;
+  const isOnline = typeof navigator !== 'undefined' && navigator.onLine !== false;
 
   // Tier 1 — Server-side Gemini TTS proxy (/api/ai/tts)
   if ((mode === 'auto' || mode === 'gemini') && isOnline) {
@@ -65,35 +70,31 @@ export async function speakText(text: string, options: TTSOptions = {}): Promise
       return;
     }
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 15000);
-    try {
-      const res = await fetch('/api/ai/tts', {
+    const result = await safeFetchJson<{ audioBase64?: string; mimeType?: string }>(
+      '/api/ai/tts',
+      {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           text,
           languageCode: getSpeechBcp47Tag(langCode),
         }),
-        signal: controller.signal,
-      });
+      },
+      15_000
+    );
 
-      if (res.ok) {
-        const data = (await res.json()) as { audioBase64?: string; mimeType?: string };
-        if (data?.audioBase64) {
-          const blob = base64ToBlob(data.audioBase64, data.mimeType || 'audio/wav');
-          const url = URL.createObjectURL(blob);
-          audioCache.set(cacheKey, url);
-          currentActiveEngine = 'Gemini TTS';
-          options.onEngineChange?.('Gemini TTS');
-          await playAudioUrl(url, rate);
-          return;
-        }
+    if (result.ok && result.data?.audioBase64) {
+      try {
+        const blob = base64ToBlob(result.data.audioBase64, result.data.mimeType || 'audio/wav');
+        const url = URL.createObjectURL(blob);
+        audioCache.set(cacheKey, url);
+        currentActiveEngine = 'Gemini TTS';
+        options.onEngineChange?.('Gemini TTS');
+        await playAudioUrl(url, rate);
+        return;
+      } catch {
+        // Fall through to Tier 2 / Tier 3 on decode failure
       }
-    } catch {
-      // Fall through to Tier 2 / Tier 3 on HTTP error, timeout, or offline failure
-    } finally {
-      clearTimeout(timer);
     }
   }
 
@@ -160,43 +161,56 @@ async function speakWithBrowserFallback(
   rate: number,
   pitch: number
 ): Promise<void> {
-  if (typeof window === 'undefined' || !window.speechSynthesis) return;
+  if (!hasSpeechSynthesis()) return;
 
-  const voices = await waitForSystemVoices(1000);
-  const bcp47 = getSpeechBcp47Tag(langCode).toLowerCase();
-  const langPrefix = bcp47.split('-')[0];
+  try {
+    const voices = await waitForSystemVoices(1000);
+    const bcp47 = getSpeechBcp47Tag(langCode).toLowerCase();
+    const langPrefix = bcp47.split('-')[0];
 
-  const matched = voices.filter((v) => {
-    const vLang = v.lang.toLowerCase();
-    return vLang === bcp47 || vLang.startsWith(langPrefix);
-  });
+    const matched = voices.filter((v) => {
+      const vLang = (v.lang || '').toLowerCase();
+      return vLang === bcp47 || vLang.startsWith(langPrefix);
+    });
 
-  const ranked = matched.sort((a, b) => {
-    const gA = classifyVoiceGender({ name: a.name, lang: a.lang });
-    const gB = classifyVoiceGender({ name: b.name, lang: b.lang });
-    if (gA === persona && gB !== persona) return -1;
-    if (gB === persona && gA !== persona) return 1;
-    return 0;
-  });
+    const ranked = matched.sort((a, b) => {
+      const gA = classifyVoiceGender({ name: a.name, lang: a.lang });
+      const gB = classifyVoiceGender({ name: b.name, lang: b.lang });
+      if (gA === persona && gB !== persona) return -1;
+      if (gB === persona && gA !== persona) return 1;
+      return 0;
+    });
 
-  const chosenVoice = ranked[0] || voices.find((v) => v.lang.toLowerCase().startsWith('en')) || voices[0];
+    const chosenVoice = ranked[0] || voices.find((v) => (v.lang || '').toLowerCase().startsWith('en')) || voices[0];
 
-  return new Promise((resolve) => {
-    const utter = new SpeechSynthesisUtterance(text);
-    currentUtterance = utter;
-    if (chosenVoice) utter.voice = chosenVoice;
-    utter.rate = Math.max(0.75, Math.min(1.25, rate));
-    utter.pitch = Math.max(0.8, Math.min(1.2, pitch));
+    return new Promise((resolve) => {
+      try {
+        if (typeof SpeechSynthesisUtterance === 'undefined') {
+          resolve();
+          return;
+        }
+        const utter = new SpeechSynthesisUtterance(text);
+        currentUtterance = utter;
+        if (chosenVoice) utter.voice = chosenVoice;
+        utter.rate = Math.max(0.75, Math.min(1.25, rate));
+        utter.pitch = Math.max(0.8, Math.min(1.2, pitch));
 
-    utter.onend = () => {
-      currentUtterance = null;
-      resolve();
-    };
-    utter.onerror = () => {
-      currentUtterance = null;
-      resolve();
-    };
+        utter.onend = () => {
+          currentUtterance = null;
+          resolve();
+        };
+        utter.onerror = () => {
+          currentUtterance = null;
+          resolve();
+        };
 
-    window.speechSynthesis.speak(utter);
-  });
+        window.speechSynthesis.speak(utter);
+      } catch {
+        currentUtterance = null;
+        resolve();
+      }
+    });
+  } catch {
+    // Ignore unsupported speechSynthesis environments
+  }
 }

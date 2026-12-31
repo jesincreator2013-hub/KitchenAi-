@@ -76,7 +76,7 @@ export function LiveChefModal({
     let active = true;
 
     async function startCamera() {
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      if (typeof navigator === 'undefined' || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         if (active) setCameraState('fallback');
         return;
       }
@@ -188,26 +188,29 @@ export function LiveChefModal({
     setQuestion('');
     triggerHaptic('medium');
 
-    const snapshot = captureCompressedJpeg();
-    const res = await analyzeKitchenCamera({
-      imageBase64: snapshot,
-      mimeType: 'image/jpeg',
-      question: q,
-      languageCode,
-      languageName: lang.englishName,
-      recipeTitle,
-      aiEffort,
-    });
+    try {
+      const snapshot = captureCompressedJpeg();
+      const res = await analyzeKitchenCamera({
+        imageBase64: snapshot,
+        mimeType: 'image/jpeg',
+        question: q,
+        languageCode,
+        languageName: lang.englishName,
+        recipeTitle,
+        aiEffort,
+      });
 
-    const entry: TurnEntry = {
-      id: `live-${Date.now()}`,
-      question: q,
-      reply: res.reply,
-      engineUsed: res.engineUsed,
-    };
-    setTurns((prev) => [entry, ...prev].slice(0, 6));
-    setBusy(false);
-    void speakReply(res.reply, entry.id);
+      const entry: TurnEntry = {
+        id: `live-${Date.now()}`,
+        question: q,
+        reply: res.reply,
+        engineUsed: res.engineUsed,
+      };
+      setTurns((prev) => [entry, ...prev].slice(0, 6));
+      void speakReply(res.reply, entry.id);
+    } finally {
+      setBusy(false);
+    }
   };
 
   const toggleMic = () => {

@@ -32,9 +32,25 @@ export const NearbyStoresSheet: React.FC<NearbyStoresSheetProps> = ({
   }, []);
 
   useEffect(() => {
-    if (isOpen) {
-      loadStores(coords, category);
-    }
+    if (!isOpen) return;
+    let cancelled = false;
+    setLoading(true);
+    setErrorMsg(null);
+    findNearbyStores(coords, category)
+      .then((results) => {
+        if (!cancelled) setStores(results);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setErrorMsg('Could not fetch nearby stores. Showing maps search links.');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [isOpen, coords, category]);
 
   const loadStores = async (c: { lat: number; lng: number }, cat: 'all' | 'ingredients' | 'equipment') => {
@@ -43,7 +59,7 @@ export const NearbyStoresSheet: React.FC<NearbyStoresSheetProps> = ({
     try {
       const results = await findNearbyStores(c, cat);
       setStores(results);
-    } catch (err: any) {
+    } catch {
       setErrorMsg('Could not fetch nearby stores. Showing maps search links.');
     } finally {
       setLoading(false);
@@ -63,6 +79,7 @@ export const NearbyStoresSheet: React.FC<NearbyStoresSheetProps> = ({
       await loadStores(newCoords, category);
     } catch {
       setErrorMsg('GPS location access denied or timed out. Please enter city manually.');
+    } finally {
       setLoading(false);
     }
   };

@@ -128,36 +128,58 @@ export function calculateRecipeCost(
   customPrices: Record<string, number> = {}
 ): ComputedRecipePricing {
   const country = getCountryByCode(countryCode);
-  const ratio = Math.max(1, Math.min(50, targetServings)) / Math.max(1, recipe.baseServings);
+  const safeBaseServings = Math.max(1, Number(recipe?.baseServings) || 2);
+  const ratio = Math.max(1, Math.min(50, Number(targetServings) || safeBaseServings)) / safeBaseServings;
 
   let totalCost = 0;
   let totalSavingsFromSwaps = 0;
+  const safeIngredients = Array.isArray(recipe?.ingredients) ? recipe.ingredients : [];
 
-  const items: ComputedIngredientCost[] = recipe.ingredients.map((ing) => {
-    const baseLocal = getIngredientBaseLocalCost(ing, country, customPrices);
+  const items: ComputedIngredientCost[] = safeIngredients.map((ing, idx) => {
+    const ingId = ing?.id || `ing-${idx}`;
+    const safeQty = Number.isFinite(Number(ing?.baseQuantity)) ? Number(ing.baseQuantity) : 1;
+    const safePrice = Number.isFinite(Number(ing?.basePriceUSD)) ? Number(ing.basePriceUSD) : 0.35;
+    const safeIng: Ingredient = {
+      id: ingId,
+      name: ing?.name || 'Ingredient',
+      baseQuantity: safeQty,
+      unit: ing?.unit || 'unit',
+      spiceScaleMode: ing?.spiceScaleMode || 'linear',
+      category: ing?.category || 'produce',
+      basePriceUSD: safePrice,
+      allergyFlags: Array.isArray(ing?.allergyFlags) ? ing.allergyFlags : [],
+      substitutions: Array.isArray(ing?.substitutions) ? ing.substitutions : [],
+      importedItalian: ing?.importedItalian,
+      notes: ing?.notes,
+    };
+
+    const baseLocal = getIngredientBaseLocalCost(safeIng, country, customPrices);
     const scaledScaleRatio =
-      ratio > 1 && ing.spiceScaleMode === 'spice'
+      ratio > 1 && safeIng.spiceScaleMode === 'spice'
         ? Math.pow(ratio, 0.72)
-        : ratio > 1 && ing.spiceScaleMode === 'salt'
+        : ratio > 1 && safeIng.spiceScaleMode === 'salt'
           ? Math.pow(ratio, 0.65)
-          : ratio > 1 && ing.spiceScaleMode === 'fixed'
+          : ratio > 1 && safeIng.spiceScaleMode === 'fixed'
             ? Math.sqrt(ratio)
             : ratio;
 
     const originalCost = roundCurrencyAmount(baseLocal * scaledScaleRatio, country.currencyCode);
-    const swap = activeSwaps[ing.id];
+    const swap = activeSwaps[ingId];
 
     if (swap) {
       const swapQty = roundSmart(
-        scaleQuantity(ing.baseQuantity, recipe.baseServings, targetServings, ing.spiceScaleMode) *
-          swap.quantityMultiplier
+        scaleQuantity(safeIng.baseQuantity, safeBaseServings, targetServings, safeIng.spiceScaleMode) *
+          (Number(swap.quantityMultiplier) || 1)
       );
-      const swapCost = roundCurrencyAmount(originalCost * swap.priceMultiplier, country.currencyCode);
+      const swapCost = roundCurrencyAmount(
+        originalCost * (Number(swap.priceMultiplier) || 1),
+        country.currencyCode
+      );
       const delta = roundCurrencyAmount(swapCost - originalCost, country.currencyCode);
       totalCost += swapCost;
       if (delta < 0) totalSavingsFromSwaps += Math.abs(delta);
       return {
-        ingredientId: ing.id,
+        ingredientId: ingId,
         scaledQty: swapQty,
         displayQty: formatQuantity(swapQty),
         displayName: swap.name,
@@ -171,18 +193,18 @@ export function calculateRecipeCost(
     }
 
     const scaledQty = scaleQuantity(
-      ing.baseQuantity,
-      recipe.baseServings,
+      safeIng.baseQuantity,
+      safeBaseServings,
       targetServings,
-      ing.spiceScaleMode
+      safeIng.spiceScaleMode
     );
     totalCost += originalCost;
     return {
-      ingredientId: ing.id,
+      ingredientId: ingId,
       scaledQty,
       displayQty: formatQuantity(scaledQty),
-      displayName: ing.name,
-      displayUnit: ing.unit,
+      displayName: safeIng.name,
+      displayUnit: safeIng.unit,
       unitCost: originalCost,
       originalCost,
       priceDelta: 0,

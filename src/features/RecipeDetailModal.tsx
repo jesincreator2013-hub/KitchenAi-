@@ -10,6 +10,7 @@ import {
   Clock,
   Copy,
   ExternalLink,
+  Flag,
   Flame,
   ImagePlus,
   Info,
@@ -19,6 +20,7 @@ import {
   MicOff,
   Pencil,
   Play,
+  RefreshCw,
   RotateCcw,
   Send,
   Sparkles,
@@ -46,6 +48,7 @@ import {
   formatCurrency,
 } from '../services/pricingMath';
 import {customizeRecipeSmart} from '../services/recipeCustomizer';
+import {reportWrongRecipe, runLiveWebRecipeSearch} from '../services/recipeDb';
 import {translateAndSpeak} from '../services/translationService';
 import {get3VideoTutorials} from '../services/videoLinks';
 import {
@@ -152,12 +155,18 @@ export function RecipeDetailModal({
   const [photoStatus, setPhotoStatus] = useState<string | null>(null);
   const [offLoadingId, setOffLoadingId] = useState<string | null>(null);
   const [offResults, setOffResults] = useState<Record<string, OpenFoodFactsNutrition | 'none'>>({});
+  const [recheckingWeb, setRecheckingWeb] = useState(false);
+  const [webCheckMsg, setWebCheckMsg] = useState<string | null>(null);
+  const [reportedWrong, setReportedWrong] = useState(false);
+  const [reportingWrong, setReportingWrong] = useState(false);
 
   useEffect(() => {
     setWorkingRecipe(recipe);
     setServings(initialServings ?? recipe.baseServings);
     setCustomHistory([]);
     setCustomSummary(null);
+    setWebCheckMsg(null);
+    setReportedWrong(false);
   }, [recipe.id, initialServings]);
 
   useEffect(() => {
@@ -219,7 +228,69 @@ export function RecipeDetailModal({
     }
   };
 
-  const displayTitle = workingRecipe.localizedTitles[languageCode] ?? workingRecipe.title;
+  const handleRecheckFromWeb = async () => {
+    if (recheckingWeb || !isOnline) return;
+    setRecheckingWeb(true);
+    setWebCheckMsg(null);
+    triggerHaptic('light');
+    try {
+      const data = await runLiveWebRecipeSearch(workingRecipe.title);
+      if (!data || (data.meals.length === 0 && data.snippets.length === 0)) {
+        setWebCheckMsg('No additional live web references found for this dish right now.');
+        return;
+      }
+      const newRefs = [
+        ...data.meals.slice(0, 2).map((m) => ({
+          title: `TheMealDB: ${m.title}`,
+          url: m.sourceUrl,
+          source: 'themealdb' as const,
+        })),
+        ...data.snippets.slice(0, 3).map((s) => ({
+          title: s.title,
+          url: s.url,
+          source: (s.source === 'wikipedia' || s.source === 'wikibooks' || s.source === 'themealdb'
+            ? s.source
+            : 'web') as 'wikipedia' | 'wikibooks' | 'themealdb' | 'web',
+        })),
+      ];
+      setWorkingRecipe((prev) => ({
+        ...prev,
+        confidenceBadge: 'Web Grounded',
+        sourceRefs: [
+          ...newRefs,
+          ...(prev.sourceRefs ?? []).filter((r) => !newRefs.some((n) => n.url === r.url)),
+        ].slice(0, 5),
+      }));
+      setWebCheckMsg(
+        `Verified against ${data.meals.length} meal source(s) & ${data.snippets.length} web snippet(s).`
+      );
+    } finally {
+      setRecheckingWeb(false);
+    }
+  };
+
+  const handleReportWrong = async () => {
+    if (reportingWrong || reportedWrong) return;
+    setReportingWrong(true);
+    triggerHaptic('light');
+    try {
+      const ok = await reportWrongRecipe({
+        recipeId: workingRecipe.id,
+        title: workingRecipe.title,
+        reason: 'User flagged ingredients or steps as inaccurate from Recipe Detail.',
+      });
+      setReportedWrong(true);
+      setWebCheckMsg(
+        ok
+          ? 'Thanks! Report saved to SQLite so this recipe can be reviewed.'
+          : 'Report noted locally for review.'
+      );
+    } finally {
+      setReportingWrong(false);
+    }
+  };
+
+  const displayTitle = workingRecipe.localizedTitles?.[languageCode] ?? workingRecipe.title;
 
   const equipmentAdapted = useMemo(
     () => adaptRecipeForEquipment(workingRecipe, equipment),
@@ -238,7 +309,7 @@ export function RecipeDetailModal({
         workingRecipe.title,
         displayTitle,
         languageCode,
-        workingRecipe.videoTutorials.find((v) => v.embedYoutubeId)?.embedYoutubeId
+        (workingRecipe.videoTutorials ?? []).find((v) => v.embedYoutubeId)?.embedYoutubeId
       ),
     [workingRecipe.id, workingRecipe.title, displayTitle, languageCode, workingRecipe.videoTutorials]
   );
@@ -365,8 +436,8 @@ export function RecipeDetailModal({
     onConfirmTasty(workingRecipe);
   };
 
-  const oilInfo = balanceLabel(workingRecipe.nutrition.oilLevel);
-  const sugarInfo = balanceLabel(workingRecipe.nutrition.sugarLevel);
+  const oilInfo = balanceLabel(workingRecipe.nutrition?.oilLevel ?? 'balanced');
+  const sugarInfo = balanceLabel(workingRecipe.nutrition?.sugarLevel ?? 'balanced');
 
   return (
     <motion.div
@@ -479,6 +550,32 @@ export function RecipeDetailModal({
                     <span>{generatingPhoto ? 'Generating...' : 'Generate Food Photo'}</span>
                   </button>
                 )}
+                <button
+                  type="button"
+                  disabled={recheckingWeb || !isOnline}
+                  onClick={() => void handleRecheckFromWeb()}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[#BFDBFE] bg-[#EFF6FF] px-3 py-2 text-xs font-bold text-[#1E40AF] transition hover:border-[#1E40AF] disabled:opacity-50 min-h-[38px]"
+                >
+                  {recheckingWeb ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  <span>{recheckingWeb ? 'Checking...' : 'Re-check from Web'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={reportingWrong || reportedWrong}
+                  onClick={() => void handleReportWrong()}
+                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-bold transition min-h-[38px] ${
+                    reportedWrong
+                      ? 'border-[#A7F3D0] bg-[#ECFDF5] text-[#065F46]'
+                      : 'border-[#FECACA] bg-[#FEF2F2] text-[#B91C1C] hover:border-[#DC2626]'
+                  }`}
+                >
+                  <Flag className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{reportedWrong ? 'Reported' : 'Report Wrong Recipe'}</span>
+                </button>
               </div>
             </div>
             {translateNotice && (
@@ -486,6 +583,55 @@ export function RecipeDetailModal({
             )}
             {photoStatus && (
               <p className="-mt-4 text-[11px] font-medium text-[#15803D]">{photoStatus}</p>
+            )}
+            {webCheckMsg && (
+              <p className="-mt-4 text-[11px] font-medium text-[#1E40AF]">{webCheckMsg}</p>
+            )}
+
+            {(workingRecipe.confidenceBadge ||
+              workingRecipe.heatLevel ||
+              workingRecipe.sourceUrl ||
+              (workingRecipe.sourceRefs && workingRecipe.sourceRefs.length > 0)) && (
+              <div className="-mt-4 flex flex-wrap items-center gap-2 text-[11px]">
+                {workingRecipe.confidenceBadge && (
+                  <span
+                    className={`rounded-md border px-2 py-0.5 font-bold ${
+                      workingRecipe.confidenceBadge === 'Verified Local DB'
+                        ? 'border-[#A7F3D0] bg-[#ECFDF5] text-[#065F46]'
+                        : workingRecipe.confidenceBadge === 'Web Grounded'
+                          ? 'border-[#BFDBFE] bg-[#EFF6FF] text-[#1E40AF]'
+                          : 'border-[#FDE68A] bg-[#FFFBEB] text-[#92400E]'
+                    }`}
+                  >
+                    {workingRecipe.confidenceBadge}
+                  </span>
+                )}
+                {workingRecipe.heatLevel && (
+                  <span className="inline-flex items-center gap-1 rounded-md border border-[#EFE6D5] bg-white px-2 py-0.5 font-semibold text-[#4B5563]">
+                    <Flame className="h-3 w-3 text-[#F58220]" aria-hidden="true" />
+                    Heat: {workingRecipe.heatLevel}
+                  </span>
+                )}
+                {(workingRecipe.sourceRefs && workingRecipe.sourceRefs.length > 0
+                  ? workingRecipe.sourceRefs
+                  : workingRecipe.sourceUrl
+                    ? [{title: 'Source Reference', url: workingRecipe.sourceUrl, source: 'web'}]
+                    : []
+                )
+                  .filter((ref) => /^https?:\/\//i.test(ref.url))
+                  .slice(0, 3)
+                  .map((ref, idx) => (
+                    <button
+                      key={`${ref.url}-${idx}`}
+                      type="button"
+                      onClick={() => openExternalLink(ref.url)}
+                      className="inline-flex items-center gap-1 rounded-md border border-[#EFE6D5] bg-white px-2 py-0.5 font-semibold text-[#1B7A43] hover:border-[#1B7A43]"
+                    >
+                      <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                      <span className="max-w-[160px] truncate">{ref.title}</span>
+                    </button>
+                  ))}
+              </div>
             )}
 
             {/* Quick 1-Tap AI Agent Handoff */}
@@ -590,6 +736,38 @@ export function RecipeDetailModal({
                   <p className="mt-0.5">{recipe.safetyAlerts.join(' ')}</p>
                 </div>
               </div>
+            )}
+
+            {/* Required Equipment & Key Chef Tip / Mistake to Avoid */}
+            {((workingRecipe.equipment && workingRecipe.equipment.length > 0) ||
+              (workingRecipe.chefTips && workingRecipe.chefTips.length > 0)) && (
+              <section className="rounded-2xl bg-white p-4 border border-[#EFE6D5] space-y-3">
+                {workingRecipe.equipment && workingRecipe.equipment.length > 0 && (
+                  <div>
+                    <p className="text-xs font-bold text-[#1F2937] mb-1.5">Tools &amp; Equipment Needed</p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {workingRecipe.equipment.map((eq, idx) => (
+                        <span
+                          key={`${eq}-${idx}`}
+                          className="rounded-lg border border-[#EFE6D5] bg-[#FFF8EE] px-2.5 py-1 text-[11px] font-semibold text-[#4B5563]"
+                        >
+                          {eq}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                {workingRecipe.chefTips && workingRecipe.chefTips.length > 0 && (
+                  <div className="rounded-xl bg-[#ECFDF5] border border-[#A7F3D0] p-3 text-xs text-[#065F46] space-y-1">
+                    <p className="font-bold">Chef Tip &amp; Key Mistake to Avoid</p>
+                    {workingRecipe.chefTips.map((tip, idx) => (
+                      <p key={idx} className="leading-relaxed">
+                        • {tip}
+                      </p>
+                    ))}
+                  </div>
+                )}
+              </section>
             )}
 
             {/* Baking Tips & No-Oven Workaround */}
@@ -732,11 +910,11 @@ export function RecipeDetailModal({
               </div>
               <div className="grid grid-cols-5 divide-x rtl:divide-x-reverse divide-[#EFE6D5] rounded-2xl bg-white border border-[#EFE6D5] py-3 text-center">
                 {[
-                  {label: labels.calories, value: `${recipe.nutrition.calories}`},
-                  {label: labels.protein, value: `${recipe.nutrition.proteinG}g`},
-                  {label: labels.carbs, value: `${recipe.nutrition.carbsG}g`},
-                  {label: labels.fat, value: `${recipe.nutrition.fatG}g`},
-                  {label: labels.fiber, value: `${recipe.nutrition.fiberG}g`},
+                  {label: labels.calories, value: `${recipe.nutrition?.calories ?? 350}`},
+                  {label: labels.protein, value: `${recipe.nutrition?.proteinG ?? 12}g`},
+                  {label: labels.carbs, value: `${recipe.nutrition?.carbsG ?? 38}g`},
+                  {label: labels.fat, value: `${recipe.nutrition?.fatG ?? 12}g`},
+                  {label: labels.fiber, value: `${recipe.nutrition?.fiberG ?? 4}g`},
                 ].map((m) => (
                   <div key={m.label} className="px-1">
                     <p className="text-sm font-bold text-[#1F2937] tabular-nums sm:text-base">{m.value}</p>
@@ -744,7 +922,7 @@ export function RecipeDetailModal({
                   </div>
                 ))}
               </div>
-              {recipe.tags.length > 0 && (
+              {Array.isArray(recipe.tags) && recipe.tags.length > 0 && (
                 <p className="mt-2 text-xs text-[#5C6573]">
                   Goals: {recipe.tags.join(' · ')}
                 </p>
@@ -771,14 +949,26 @@ export function RecipeDetailModal({
               </div>
 
               <div className="divide-y divide-[#EFE6D5] rounded-2xl bg-white border border-[#EFE6D5]">
-                {workingRecipe.ingredients.map((ing) => {
-                  const computed = pricing.items.find((i) => i.ingredientId === ing.id)!;
-                  const hasSwaps = ing.substitutions && ing.substitutions.length > 0;
-                  const isExpanded = expandedSwapId === ing.id;
-                  const isEditing = editingPriceId === ing.id;
+                {(Array.isArray(workingRecipe.ingredients) ? workingRecipe.ingredients : []).map((ing, ingIdx) => {
+                  const ingKey = ing.id || `ing-${ingIdx}`;
+                  const computed = pricing.items.find((i) => i.ingredientId === ingKey) ??
+                    pricing.items[ingIdx] ?? {
+                      ingredientId: ingKey,
+                      scaledQty: Number(ing.baseQuantity) || 1,
+                      displayQty: String(ing.baseQuantity ?? 1),
+                      displayName: ing.name || 'Ingredient',
+                      displayUnit: ing.unit || 'unit',
+                      unitCost: 0,
+                      originalCost: 0,
+                      priceDelta: 0,
+                      isSwapped: false,
+                    };
+                  const hasSwaps = Array.isArray(ing.substitutions) && ing.substitutions.length > 0;
+                  const isExpanded = expandedSwapId === ingKey;
+                  const isEditing = editingPriceId === ingKey;
 
                   return (
-                    <div key={ing.id} className="px-4 py-3.5">
+                    <div key={`${ingKey}-${ingIdx}`} className="px-4 py-3.5">
                       <div className="flex items-center justify-between gap-3">
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-baseline gap-x-2">
@@ -790,6 +980,11 @@ export function RecipeDetailModal({
                             </span>
                           </div>
                           <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[#5C6573]">
+                            {ing.notes && (
+                              <span className="font-medium text-[#1B7A43]/90">
+                                ({ing.notes})
+                              </span>
+                            )}
                             {computed.isSwapped && (
                               <span className="font-semibold text-[#15803D]">
                                 {labels.swappedTo} · orig. {ing.name}
@@ -1055,12 +1250,18 @@ export function RecipeDetailModal({
                       </span>
                       <div className="min-w-0 flex-1">
                         <p className="text-sm leading-relaxed text-[#1F2937]">{st.instruction}</p>
-                        {(st.durationSeconds || st.tip) && (
+                        {(st.heatLevel || st.durationSeconds || st.durationMinutes || st.tip) && (
                           <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-[#5C6573]">
-                            {st.durationSeconds && (
+                            {st.heatLevel && (
+                              <span className="inline-flex items-center gap-1 rounded-md bg-[#FEF3C7] px-2 py-0.5 text-[11px] font-bold text-[#92400E]">
+                                <Flame className="h-3 w-3 text-[#F58220]" aria-hidden="true" />
+                                {st.heatLevel} Heat
+                              </span>
+                            )}
+                            {(st.durationMinutes || st.durationSeconds) && (
                               <span className="inline-flex items-center gap-1 font-medium text-[#B45309] tabular-nums">
                                 <Clock className="h-3.5 w-3.5" aria-hidden="true" />
-                                {Math.round(st.durationSeconds / 60)} min
+                                {st.durationMinutes ?? Math.max(1, Math.round((st.durationSeconds || 60) / 60))} min
                               </span>
                             )}
                             {st.tip && <span>· {st.tip}</span>}

@@ -31,10 +31,23 @@ export function customizeRecipeLocally(
   const lower = instruction.toLowerCase();
   let updated: Recipe = {
     ...recipe,
-    ingredients: recipe.ingredients.map((i) => ({...i, substitutions: [...i.substitutions]})),
-    steps: recipe.steps.map((s) => ({...s})),
-    nutrition: {...recipe.nutrition},
-    tags: [...recipe.tags],
+    ingredients: (Array.isArray(recipe.ingredients) ? recipe.ingredients : []).map((i) => ({
+      ...i,
+      substitutions: Array.isArray(i.substitutions) ? [...i.substitutions] : [],
+    })),
+    steps: (Array.isArray(recipe.steps) ? recipe.steps : []).map((s) => ({...s})),
+    nutrition: recipe.nutrition
+      ? {...recipe.nutrition}
+      : {
+          calories: 320,
+          proteinG: 12,
+          carbsG: 36,
+          fatG: 10,
+          fiberG: 4,
+          oilLevel: 'balanced',
+          sugarLevel: 'balanced',
+        },
+    tags: Array.isArray(recipe.tags) ? [...recipe.tags] : [],
   };
   const notes: string[] = [];
   let newServings: number | undefined;
@@ -221,6 +234,8 @@ export async function customizeRecipeSmart(input: {
         signal,
       });
       if (!res.ok) return null;
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (!ct.includes('application/json')) return null;
       return (await res.json()) as {
         configured?: boolean;
         summary?: string;

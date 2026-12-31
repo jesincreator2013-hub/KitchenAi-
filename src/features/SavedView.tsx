@@ -140,7 +140,7 @@ export function SavedView({
                     {recipe.cuisine} · {recipe.prepMinutes + recipe.cookMinutes} min
                   </p>
                   <p className="mt-1 text-base font-bold text-[#1F2937]">
-                    {recipe.localizedTitles[languageCode] ?? recipe.title}
+                    {recipe.localizedTitles?.[languageCode] ?? recipe.title}
                   </p>
                 </div>
               </button>

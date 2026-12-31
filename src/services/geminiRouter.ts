@@ -8,6 +8,7 @@ import {
   type ProviderId,
 } from './aiProviderConfig';
 import { searchUnifiedRecipes, type RecipeSearchSource } from './recipeDb';
+import { hasIndexedDB, safeFetchJson, safeStorage } from '../utils/safeStorage';
 
 export type FreeTierModelId =
   | 'auto'
@@ -17,12 +18,14 @@ export type FreeTierModelId =
   | 'gemini-3.6-flash'
   | 'gemini-3.5-flash-lite';
 
-export type ByokProviderId = Exclude<ProviderId, 'workers-ai'>;
+export type ByokProviderId = ProviderId;
 
 export interface ByokKeys {
   gemini: string;
-  cerebras: string;
   groq: string;
+  sambanova: string;
+  cohere: string;
+  mistral: string;
 }
 
 export interface GeminiRouterOptions {
@@ -74,55 +77,50 @@ function getEndpoint(workerPath: string, serverFallbackPath: string): string {
 // ---------------------------------------------------------------------------
 // Optional user BYOK keys (strictly localStorage, never logged or shared)
 // ---------------------------------------------------------------------------
+const EMPTY_BYOK: ByokKeys = {
+  gemini: '',
+  groq: '',
+  sambanova: '',
+  cohere: '',
+  mistral: '',
+};
+
 export function getByokKeys(): ByokKeys {
-  try {
-    if (typeof localStorage === 'undefined') return { gemini: '', cerebras: '', groq: '' };
-    const raw = localStorage.getItem(BYOK_STORAGE_KEY);
-    if (!raw) return { gemini: '', cerebras: '', groq: '' };
-    const parsed = JSON.parse(raw) as Partial<ByokKeys>;
-    return {
-      gemini: typeof parsed.gemini === 'string' ? parsed.gemini.trim() : '',
-      cerebras: typeof parsed.cerebras === 'string' ? parsed.cerebras.trim() : '',
-      groq: typeof parsed.groq === 'string' ? parsed.groq.trim() : '',
-    };
-  } catch {
-    return { gemini: '', cerebras: '', groq: '' };
-  }
+  const parsed = safeStorage.get<Partial<ByokKeys>>(BYOK_STORAGE_KEY, {});
+  return {
+    gemini: typeof parsed?.gemini === 'string' ? parsed.gemini.trim() : '',
+    groq: typeof parsed?.groq === 'string' ? parsed.groq.trim() : '',
+    sambanova: typeof parsed?.sambanova === 'string' ? parsed.sambanova.trim() : '',
+    cohere: typeof parsed?.cohere === 'string' ? parsed.cohere.trim() : '',
+    mistral: typeof parsed?.mistral === 'string' ? parsed.mistral.trim() : '',
+  };
 }
 
 export function saveByokKeys(keys: Partial<ByokKeys>): ByokKeys {
   const current = getByokKeys();
   const next: ByokKeys = {
     gemini: typeof keys.gemini === 'string' ? keys.gemini.trim() : current.gemini,
-    cerebras: typeof keys.cerebras === 'string' ? keys.cerebras.trim() : current.cerebras,
     groq: typeof keys.groq === 'string' ? keys.groq.trim() : current.groq,
+    sambanova: typeof keys.sambanova === 'string' ? keys.sambanova.trim() : current.sambanova,
+    cohere: typeof keys.cohere === 'string' ? keys.cohere.trim() : current.cohere,
+    mistral: typeof keys.mistral === 'string' ? keys.mistral.trim() : current.mistral,
   };
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(BYOK_STORAGE_KEY, JSON.stringify(next));
-    }
-  } catch {
-    // ignore storage errors
-  }
+  safeStorage.set(BYOK_STORAGE_KEY, next);
   return next;
 }
 
 export function clearByokKeys(): void {
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.removeItem(BYOK_STORAGE_KEY);
-    }
-  } catch {
-    // ignore storage errors
-  }
+  safeStorage.remove(BYOK_STORAGE_KEY);
 }
 
 export function buildByokHeaders(): Record<string, string> {
   const keys = getByokKeys();
   const headers: Record<string, string> = {};
   if (keys.gemini) headers['x-byok-gemini'] = keys.gemini;
-  if (keys.cerebras) headers['x-byok-cerebras'] = keys.cerebras;
   if (keys.groq) headers['x-byok-groq'] = keys.groq;
+  if (keys.sambanova) headers['x-byok-sambanova'] = keys.sambanova;
+  if (keys.cohere) headers['x-byok-cohere'] = keys.cohere;
+  if (keys.mistral) headers['x-byok-mistral'] = keys.mistral;
   return headers;
 }
 
@@ -139,15 +137,8 @@ function normalizeAnswerCacheKey(
 }
 
 function loadAnswerCache(): CachedAnswerEntry[] {
-  try {
-    if (typeof localStorage === 'undefined') return [];
-    const raw = localStorage.getItem(ANSWER_CACHE_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as CachedAnswerEntry[];
-    return Array.isArray(parsed) ? parsed.slice(0, MAX_CACHED_ANSWERS) : [];
-  } catch {
-    return [];
-  }
+  const parsed = safeStorage.get<CachedAnswerEntry[]>(ANSWER_CACHE_STORAGE_KEY, []);
+  return Array.isArray(parsed) ? parsed.slice(0, MAX_CACHED_ANSWERS) : [];
 }
 
 export function getCachedAIAnswer(
@@ -156,7 +147,7 @@ export function getCachedAIAnswer(
   effort: AIEffort = 'fast'
 ): RouterAnswerResult | null {
   const key = normalizeAnswerCacheKey(prompt, languageCode, effort);
-  const hit = loadAnswerCache().find((entry) => entry.key === key);
+  const hit = loadAnswerCache().find((entry) => entry && entry.key === key && typeof entry.text === 'string');
   if (!hit) return null;
   return {
     text: hit.text,
@@ -174,7 +165,7 @@ export function saveCachedAIAnswer(
   effort: AIEffort = 'fast'
 ): void {
   const key = normalizeAnswerCacheKey(prompt, languageCode, effort);
-  const existing = loadAnswerCache().filter((entry) => entry.key !== key);
+  const existing = loadAnswerCache().filter((entry) => entry && entry.key !== key);
   const next: CachedAnswerEntry[] = [
     {
       key,
@@ -185,23 +176,11 @@ export function saveCachedAIAnswer(
     },
     ...existing,
   ].slice(0, MAX_CACHED_ANSWERS);
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(ANSWER_CACHE_STORAGE_KEY, JSON.stringify(next));
-    }
-  } catch {
-    // ignore storage quota errors
-  }
+  safeStorage.set(ANSWER_CACHE_STORAGE_KEY, next);
 }
 
 export function clearAIAnswerCache(): void {
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.removeItem(ANSWER_CACHE_STORAGE_KEY);
-    }
-  } catch {
-    // ignore
-  }
+  safeStorage.remove(ANSWER_CACHE_STORAGE_KEY);
 }
 
 export function getCachedAIAnswerCount(): number {
@@ -209,7 +188,7 @@ export function getCachedAIAnswerCount(): number {
 }
 
 // ---------------------------------------------------------------------------
-// Zero-AI shortcut: search/open catalog recipes from Cloud SQL / Supabase / R2 / local
+// Zero-AI shortcut: search/open catalog recipes from built-in SQLite / IndexedDB
 // ---------------------------------------------------------------------------
 export async function tryZeroAIShortcut(
   query: string,
@@ -217,7 +196,6 @@ export async function tryZeroAIShortcut(
     continent?: string;
     maxMinutes?: number;
     limit?: number;
-    searchSourcePref?: 'auto' | 'cloud-sql' | 'supabase';
   }
 ): Promise<{ recipes: Recipe[]; sourceUsed: RecipeSearchSource }> {
   return searchUnifiedRecipes(query, filters);
@@ -228,11 +206,28 @@ export async function tryZeroAIShortcut(
 // ---------------------------------------------------------------------------
 function buildEmptySnapshot(): ProviderHealthSnapshot {
   return {
+    db: {
+      engine: hasIndexedDB() ? 'indexeddb' : 'unavailable',
+      status: 'fallback',
+      recipeCount: 0,
+    },
+    webLookup: {
+      themealdb: true,
+      wikipedia: true,
+      wikibooks: true,
+      tavily: false,
+      exa: false,
+      serper: false,
+    },
     configured: {
       GEMINI_API_KEY: false,
-      CEREBRAS_API_KEY: false,
       GROQ_API_KEY: false,
-      AI: false,
+      SAMBANOVA_API_KEY: false,
+      COHERE_API_KEY: false,
+      MISTRAL_API_KEY: false,
+      TAVILY_API_KEY: false,
+      EXA_API_KEY: false,
+      SERPER_API_KEY: false,
     },
     verifiedAt: null,
     results: PROVIDER_POOLS.flatMap((pool) =>
@@ -248,61 +243,76 @@ function buildEmptySnapshot(): ProviderHealthSnapshot {
   };
 }
 
+function normalizeSnapshot(
+  raw: Partial<ProviderHealthSnapshot> | null | undefined,
+  fallback?: ProviderHealthSnapshot
+): ProviderHealthSnapshot {
+  const base = fallback || buildEmptySnapshot();
+  const data = raw && typeof raw === 'object' ? raw : {};
+  const results =
+    Array.isArray(data.results) && data.results.length > 0
+      ? data.results.filter((r) => r && typeof r.provider === 'string' && typeof r.model === 'string')
+      : base.results;
+
+  return {
+    db: {
+      engine: data.db?.engine || base.db?.engine || (hasIndexedDB() ? 'indexeddb' : 'unavailable'),
+      status: data.db?.status || base.db?.status || 'fallback',
+      recipeCount: typeof data.db?.recipeCount === 'number' ? data.db.recipeCount : base.db?.recipeCount ?? 0,
+    },
+    webLookup: {
+      themealdb: data.webLookup?.themealdb ?? base.webLookup?.themealdb ?? true,
+      wikipedia: data.webLookup?.wikipedia ?? base.webLookup?.wikipedia ?? true,
+      wikibooks: data.webLookup?.wikibooks ?? base.webLookup?.wikibooks ?? true,
+      tavily: Boolean(data.webLookup?.tavily ?? base.webLookup?.tavily),
+      exa: Boolean(data.webLookup?.exa ?? base.webLookup?.exa),
+      serper: Boolean(data.webLookup?.serper ?? base.webLookup?.serper),
+    },
+    configured: {
+      GEMINI_API_KEY: Boolean(data.configured?.GEMINI_API_KEY ?? base.configured.GEMINI_API_KEY),
+      GROQ_API_KEY: Boolean(data.configured?.GROQ_API_KEY ?? base.configured.GROQ_API_KEY),
+      SAMBANOVA_API_KEY: Boolean(data.configured?.SAMBANOVA_API_KEY ?? base.configured.SAMBANOVA_API_KEY),
+      COHERE_API_KEY: Boolean(data.configured?.COHERE_API_KEY ?? base.configured.COHERE_API_KEY),
+      MISTRAL_API_KEY: Boolean(data.configured?.MISTRAL_API_KEY ?? base.configured.MISTRAL_API_KEY),
+      TAVILY_API_KEY: Boolean(data.configured?.TAVILY_API_KEY ?? base.configured.TAVILY_API_KEY),
+      EXA_API_KEY: Boolean(data.configured?.EXA_API_KEY ?? base.configured.EXA_API_KEY),
+      SERPER_API_KEY: Boolean(data.configured?.SERPER_API_KEY ?? base.configured.SERPER_API_KEY),
+      CLOUDFLARE_AI_URL: Boolean(data.configured?.CLOUDFLARE_AI_URL ?? base.configured.CLOUDFLARE_AI_URL),
+      NVIDIA_NIM_API_KEY: Boolean(data.configured?.NVIDIA_NIM_API_KEY ?? base.configured.NVIDIA_NIM_API_KEY),
+      QWEN_CLOUD_URL: Boolean(data.configured?.QWEN_CLOUD_URL ?? base.configured.QWEN_CLOUD_URL),
+    },
+    verifiedAt: data.verifiedAt ?? base.verifiedAt ?? null,
+    results,
+    readyCount:
+      typeof data.readyCount === 'number' && (Array.isArray(data.results) ? data.results.length > 0 : true)
+        ? data.readyCount
+        : base.readyCount,
+    totalCount: typeof data.totalCount === 'number' && data.totalCount > 0 ? data.totalCount : ALL_TEXT_MODEL_COUNT,
+  };
+}
+
 export function loadSavedHealthSnapshot(): ProviderHealthSnapshot {
-  try {
-    if (typeof localStorage === 'undefined') return buildEmptySnapshot();
-    const raw = localStorage.getItem(HEALTH_SNAPSHOT_STORAGE_KEY);
-    if (!raw) return buildEmptySnapshot();
-    const parsed = JSON.parse(raw) as ProviderHealthSnapshot;
-    if (parsed && Array.isArray(parsed.results)) return parsed;
-  } catch {
-    // ignore
-  }
-  return buildEmptySnapshot();
+  const parsed = safeStorage.get<Partial<ProviderHealthSnapshot> | null>(
+    HEALTH_SNAPSHOT_STORAGE_KEY,
+    null
+  );
+  return normalizeSnapshot(parsed, buildEmptySnapshot());
 }
 
 function saveHealthSnapshot(snapshot: ProviderHealthSnapshot): void {
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(HEALTH_SNAPSHOT_STORAGE_KEY, JSON.stringify(snapshot));
-    }
-  } catch {
-    // ignore
-  }
+  safeStorage.set(HEALTH_SNAPSHOT_STORAGE_KEY, snapshot);
 }
 
 export async function fetchProviderHealth(): Promise<ProviderHealthSnapshot> {
   const endpoint = getEndpoint('/health', '/api/health/providers');
-  try {
-    const res = await fetch(endpoint, { method: 'GET' });
-    if (!res.ok) return loadSavedHealthSnapshot();
-    const data = (await res.json()) as Partial<ProviderHealthSnapshot>;
-    const saved = loadSavedHealthSnapshot();
-    const snapshot: ProviderHealthSnapshot = {
-      configured: {
-        GEMINI_API_KEY: Boolean(data.configured?.GEMINI_API_KEY),
-        CEREBRAS_API_KEY: Boolean(data.configured?.CEREBRAS_API_KEY),
-        GROQ_API_KEY: Boolean(data.configured?.GROQ_API_KEY),
-        AI: Boolean(data.configured?.AI),
-        CLOUDFLARE_AI_URL: Boolean(data.configured?.CLOUDFLARE_AI_URL),
-        NVIDIA_NIM_API_KEY: Boolean(data.configured?.NVIDIA_NIM_API_KEY),
-        QWEN_CLOUD_URL: Boolean(data.configured?.QWEN_CLOUD_URL),
-      },
-      verifiedAt: data.verifiedAt ?? saved.verifiedAt ?? null,
-      results:
-        Array.isArray(data.results) && data.results.length > 0
-          ? data.results
-          : saved.results,
-      readyCount:
-        typeof data.readyCount === 'number' && (data.results?.length ?? 0) > 0
-          ? data.readyCount
-          : saved.readyCount,
-      totalCount: data.totalCount || ALL_TEXT_MODEL_COUNT,
-    };
-    return snapshot;
-  } catch {
-    return loadSavedHealthSnapshot();
-  }
+  const saved = loadSavedHealthSnapshot();
+  const result = await safeFetchJson<Partial<ProviderHealthSnapshot>>(
+    endpoint,
+    { method: 'GET' },
+    12_000
+  );
+  if (!result.ok || !result.data) return saved;
+  return normalizeSnapshot(result.data, saved);
 }
 
 export async function verifyAllProvidersAndModels(
@@ -314,37 +324,33 @@ export async function verifyAllProvidersAndModels(
     headers['x-admin-token'] = adminToken.trim();
   }
 
-  const res = await fetch(endpoint, { method: 'POST', headers });
-  const data = (await res.json().catch(() => ({}))) as Partial<ProviderHealthSnapshot> & {
-    throttled?: boolean;
-    retryAfterSeconds?: number;
-    error?: string;
-  };
+  const result = await safeFetchJson<
+    Partial<ProviderHealthSnapshot> & {
+      throttled?: boolean;
+      retryAfterSeconds?: number;
+      error?: string;
+    }
+  >(endpoint, { method: 'POST', headers }, 30_000);
 
-  if (!res.ok) {
-    throw new Error(data.error || `Verification failed (HTTP ${res.status})`);
+  if (!result.ok || !result.data) {
+    throw new Error(result.error || `Verification failed (HTTP ${result.status || 'network'})`);
   }
 
-  const snapshot: ProviderHealthSnapshot = {
-    configured: {
-      GEMINI_API_KEY: Boolean(data.configured?.GEMINI_API_KEY),
-      CEREBRAS_API_KEY: Boolean(data.configured?.CEREBRAS_API_KEY),
-      GROQ_API_KEY: Boolean(data.configured?.GROQ_API_KEY),
-      AI: Boolean(data.configured?.AI),
-      CLOUDFLARE_AI_URL: Boolean(data.configured?.CLOUDFLARE_AI_URL),
-      NVIDIA_NIM_API_KEY: Boolean(data.configured?.NVIDIA_NIM_API_KEY),
-      QWEN_CLOUD_URL: Boolean(data.configured?.QWEN_CLOUD_URL),
+  const prev = loadSavedHealthSnapshot();
+  const snapshot = normalizeSnapshot(
+    {
+      ...result.data,
+      verifiedAt: result.data.verifiedAt || new Date().toISOString(),
+      results: Array.isArray(result.data.results) ? result.data.results : [],
+      readyCount: typeof result.data.readyCount === 'number' ? result.data.readyCount : 0,
     },
-    verifiedAt: data.verifiedAt || new Date().toISOString(),
-    results: Array.isArray(data.results) ? data.results : [],
-    readyCount: typeof data.readyCount === 'number' ? data.readyCount : 0,
-    totalCount: data.totalCount || ALL_TEXT_MODEL_COUNT,
-  };
+    prev
+  );
   saveHealthSnapshot(snapshot);
   return {
     ...snapshot,
-    throttled: data.throttled,
-    retryAfterSeconds: data.retryAfterSeconds,
+    throttled: result.data.throttled,
+    retryAfterSeconds: result.data.retryAfterSeconds,
   };
 }
 
@@ -363,28 +369,32 @@ export async function testByokProviderKey(
     throw new Error('Enter an API key first.');
   }
   const endpoint = getEndpoint('/health/verify-byok', '/api/ai/test-byok');
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ provider, apiKey: trimmed }),
-  });
-  const data = (await res.json().catch(() => ({}))) as {
+  const result = await safeFetchJson<{
     provider?: ByokProviderId;
     verifiedAt?: string;
     results?: ModelHealthResult[];
     readyCount?: number;
     totalCount?: number;
     error?: string;
-  };
-  if (!res.ok) {
-    throw new Error(data.error || `Key test failed (HTTP ${res.status})`);
+  }>(
+    endpoint,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider, apiKey: trimmed }),
+    },
+    20_000
+  );
+
+  if (!result.ok || !result.data) {
+    throw new Error(result.error || `Key test failed (HTTP ${result.status || 'network'})`);
   }
   return {
     provider,
-    verifiedAt: data.verifiedAt || new Date().toISOString(),
-    results: Array.isArray(data.results) ? data.results : [],
-    readyCount: typeof data.readyCount === 'number' ? data.readyCount : 0,
-    totalCount: typeof data.totalCount === 'number' ? data.totalCount : 0,
+    verifiedAt: result.data.verifiedAt || new Date().toISOString(),
+    results: Array.isArray(result.data.results) ? result.data.results : [],
+    readyCount: typeof result.data.readyCount === 'number' ? result.data.readyCount : 0,
+    totalCount: typeof result.data.totalCount === 'number' ? result.data.totalCount : 0,
   };
 }
 
@@ -418,11 +428,17 @@ export async function callGeminiFreeTierRouter(
   }
 
   const endpoint = getEndpoint('/chat', '/api/ai/chat');
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-
-  try {
-    const res = await fetch(endpoint, {
+  const result = await safeFetchJson<{
+    text?: string;
+    reply?: string;
+    providerUsed?: string;
+    modelUsed?: string;
+    cached?: boolean;
+    triedCount?: number;
+    error?: string;
+  }>(
+    endpoint,
+    {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -435,61 +451,47 @@ export async function callGeminiFreeTierRouter(
         aiEffort: effort,
         systemInstruction: options.systemInstruction,
       }),
-      signal: controller.signal,
-    });
+    },
+    timeoutMs
+  );
 
-    if (!res.ok) {
-      const errData = (await res.json().catch(() => ({}))) as { error?: string };
-      throw new Error(errData.error || `AI proxy returned HTTP ${res.status}`);
-    }
-
-    const data = (await res.json()) as {
-      text?: string;
-      reply?: string;
-      providerUsed?: string;
-      modelUsed?: string;
-      cached?: boolean;
-      triedCount?: number;
-    };
-
-    const text = (data.text || data.reply || '').trim();
-    if (!text) {
-      throw new Error('Empty response from AI proxy');
-    }
-
-    const providerUsed = data.providerUsed || 'gemini';
-    const modelUsed = data.modelUsed || 'gemini-helium';
-    const cached = Boolean(data.cached);
-    const triedCount = typeof data.triedCount === 'number' ? data.triedCount : 1;
-
-    if (!hasByok && !cached) {
-      saveCachedAIAnswer(prompt, { text, providerUsed, modelUsed }, languageCode, effort);
-    }
-
-    recordAIDiagnostic({
-      tier: `2-Level Router (${providerUsed})`,
-      model: modelUsed,
-      endpoint,
-      status: 200,
-      ok: true,
-      message: cached ? 'Served from server prompt cache' : `Success after ${triedCount} attempt(s)`,
-      durationMs: Date.now() - startTime,
-    });
-
-    return { text, providerUsed, modelUsed, cached, triedCount };
-  } catch (err: unknown) {
-    const errorMsg = err instanceof Error ? err.message : String(err);
+  if (!result.ok || !result.data) {
+    const errorMsg = result.error || `AI proxy returned HTTP ${result.status || 'network'}`;
     recordAIDiagnostic({
       tier: '2-Level Router',
       model: options.modelPreference || 'auto',
       endpoint,
-      status: 500,
+      status: result.status || 500,
       ok: false,
       message: errorMsg,
       durationMs: Date.now() - startTime,
     });
     throw new Error(`All free-tier AI models failed. Last error: ${errorMsg}`);
-  } finally {
-    clearTimeout(timeoutId);
   }
+
+  const text = (result.data.text || result.data.reply || '').trim();
+  if (!text) {
+    throw new Error('Empty response from AI proxy');
+  }
+
+  const providerUsed = result.data.providerUsed || 'gemini';
+  const modelUsed = result.data.modelUsed || 'gemini-helium';
+  const cached = Boolean(result.data.cached);
+  const triedCount = typeof result.data.triedCount === 'number' ? result.data.triedCount : 1;
+
+  if (!hasByok && !cached) {
+    saveCachedAIAnswer(prompt, { text, providerUsed, modelUsed }, languageCode, effort);
+  }
+
+  recordAIDiagnostic({
+    tier: `2-Level Router (${providerUsed})`,
+    model: modelUsed,
+    endpoint,
+    status: 200,
+    ok: true,
+    message: cached ? 'Served from server prompt cache' : `Success after ${triedCount} attempt(s)`,
+    durationMs: Date.now() - startTime,
+  });
+
+  return { text, providerUsed, modelUsed, cached, triedCount };
 }

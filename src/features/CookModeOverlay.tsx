@@ -73,9 +73,13 @@ export function CookModeOverlay({
   const voiceRef = useRef<VoiceListenSession | null>(null);
   const langEntry = getLanguageEntry(languageCode);
 
-  const currentStep = recipe.steps[stepIdx] ?? recipe.steps[0];
+  const safeSteps =
+    Array.isArray(recipe?.steps) && recipe.steps.length > 0
+      ? recipe.steps
+      : [{index: 1, instruction: `Prepare ${recipe?.title || 'your dish'} gently and serve warm.`}];
+  const currentStep = safeSteps[stepIdx] ?? safeSteps[0];
   const isFirst = stepIdx === 0;
-  const isLast = stepIdx === recipe.steps.length - 1;
+  const isLast = stepIdx >= safeSteps.length - 1;
 
   // Screen Wake Lock during Cook Mode
   useEffect(() => {
@@ -230,7 +234,7 @@ export function CookModeOverlay({
         const cmd = parseCookVoiceCommand(text);
         if (cmd.type === 'next') {
           setDirection(1);
-          setStepIdx((i) => Math.min(recipe.steps.length - 1, i + 1));
+          setStepIdx((i) => Math.min(safeSteps.length - 1, i + 1));
           flashVoiceToast('Next step');
         } else if (cmd.type === 'prev') {
           setDirection(-1);
@@ -247,10 +251,10 @@ export function CookModeOverlay({
           else setShowRescue(true);
           flashVoiceToast('Opening Rescue Solver');
         } else if (cmd.type === 'swap') {
-          const match = recipe.ingredients.find((ing) =>
-            ing.name.toLowerCase().includes(cmd.ingredient.toLowerCase())
+          const match = (Array.isArray(recipe?.ingredients) ? recipe.ingredients : []).find((ing) =>
+            ing?.name?.toLowerCase().includes(cmd.ingredient.toLowerCase())
           );
-          if (match && match.substitutions.length > 0) {
+          if (match && Array.isArray(match.substitutions) && match.substitutions.length > 0) {
             flashVoiceToast(`Swap ${match.name}: ${match.substitutions[0].name}`);
           } else {
             flashVoiceToast(`No instant swap found for "${cmd.ingredient}"`);
@@ -288,7 +292,7 @@ export function CookModeOverlay({
       <header className="flex items-center justify-between border-b border-[#EFE6D5] bg-white px-4 py-3 sm:px-6">
         <div className="min-w-0">
           <p className="text-xs font-semibold text-[#1B7A43] tabular-nums">
-            Step {stepIdx + 1} of {recipe.steps.length} · {servings} servings
+            Step {stepIdx + 1} of {safeSteps.length} · {servings} servings
             {wakeActive ? ' · Screen awake' : ''}
           </p>
           <h2 className="truncate text-base font-bold text-[#1F2937]">{recipe.title}</h2>
@@ -332,7 +336,7 @@ export function CookModeOverlay({
       <div className="h-1.5 w-full bg-[#EFE6D5]">
         <div
           className="h-full bg-[#1B7A43] transition-all duration-300"
-          style={{width: `${((stepIdx + 1) / recipe.steps.length) * 100}%`}}
+          style={{width: `${((stepIdx + 1) / Math.max(1, safeSteps.length)) * 100}%`}}
         />
       </div>
 
@@ -480,7 +484,7 @@ export function CookModeOverlay({
             onClick={() => {
               triggerHaptic('light');
               setDirection(1);
-              setStepIdx((i) => Math.min(recipe.steps.length - 1, i + 1));
+              setStepIdx((i) => Math.min(safeSteps.length - 1, i + 1));
             }}
             className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-[#1B7A43] px-5 py-3.5 text-sm font-bold text-white min-h-[50px] active:scale-[0.98]"
           >

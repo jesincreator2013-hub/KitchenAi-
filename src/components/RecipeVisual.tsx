@@ -1,5 +1,7 @@
 import {useEffect, useState} from 'react';
-import {UtensilsCrossed} from 'lucide-react';
+import {motion} from 'framer-motion';
+import {Sparkles, UtensilsCrossed} from 'lucide-react';
+import {resolveRecipeImageUrl} from '../services/recipeDb';
 import {getCuisineFallbackImage} from '../services/recipeRepository';
 import type {Recipe} from '../types/kitchen';
 
@@ -10,83 +12,125 @@ interface RecipeVisualProps {
 }
 
 export function RecipeVisual({recipe, className = '', hideLabel = false}: RecipeVisualProps) {
-  const fallbackUrl = getCuisineFallbackImage(recipe.cuisine);
-  const [activeSrc, setActiveSrc] = useState<string>(recipe.imageUrl || fallbackUrl);
+  const safeTitle = recipe?.title || 'KitchenAI Dish';
+  const safeCuisine = recipe?.cuisine || 'Global';
+  const isSweet = recipe?.category === 'Sweets' || safeCuisine === 'Sweets';
+  const cuisineFallback = isSweet ? '' : getCuisineFallbackImage(safeCuisine);
+  const [activeSrc, setActiveSrc] = useState<string>(recipe?.imageUrl || cuisineFallback);
   const [loaded, setLoaded] = useState(false);
-  const [useSvgFallback, setUseSvgFallback] = useState(false);
+  const [useStyledFallback, setUseStyledFallback] = useState(false);
 
   useEffect(() => {
-    setActiveSrc(recipe.imageUrl || fallbackUrl);
+    let cancelled = false;
     setLoaded(false);
-    setUseSvgFallback(false);
-  }, [recipe.imageUrl, fallbackUrl]);
+    setUseStyledFallback(false);
 
-  if (activeSrc && !useSvgFallback) {
+    if (recipe?.imageUrl) {
+      setActiveSrc(recipe.imageUrl);
+      return;
+    }
+
+    if (cuisineFallback) {
+      setActiveSrc(cuisineFallback);
+      return;
+    }
+
+    // Sweet or missing-image recipe: auto-fetch real food photo on demand (TheMealDB + Wikimedia Commons)
+    setActiveSrc('');
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setUseStyledFallback(true);
+      return;
+    }
+
+    void resolveRecipeImageUrl(safeTitle)
+      .then((fetchedUrl) => {
+        if (cancelled) return;
+        if (fetchedUrl) {
+          setActiveSrc(fetchedUrl);
+        } else {
+          setUseStyledFallback(true);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setUseStyledFallback(true);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [recipe?.imageUrl, safeTitle, cuisineFallback]);
+
+  if (activeSrc && !useStyledFallback) {
     return (
       <div className={`relative overflow-hidden bg-[#EFE6D5] ${className}`}>
         {!loaded && (
           <div
-            className="absolute inset-0 animate-pulse bg-[#EFE6D5]"
+            className="absolute inset-0 animate-pulse bg-gradient-to-br from-[#ECFDF5] via-[#FFF8EE] to-[#FEF3C7]"
             aria-hidden="true"
           />
         )}
-        <img
+        <motion.img
           src={activeSrc}
           alt={recipe.title}
           referrerPolicy="no-referrer"
           loading="lazy"
+          initial={{opacity: 0}}
+          animate={{opacity: loaded ? 1 : 0}}
+          transition={{duration: 0.35, ease: 'easeOut'}}
           onLoad={() => setLoaded(true)}
           onError={() => {
-            if (activeSrc !== fallbackUrl && fallbackUrl) {
-              setActiveSrc(fallbackUrl);
+            if (cuisineFallback && activeSrc !== cuisineFallback) {
+              setActiveSrc(cuisineFallback);
               setLoaded(false);
             } else {
-              setUseSvgFallback(true);
+              setUseStyledFallback(true);
             }
           }}
-          className={`h-full w-full object-cover transition-all duration-300 group-hover:scale-[1.03] ${
-            loaded ? 'opacity-100' : 'opacity-0'
-          }`}
+          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
         />
       </div>
     );
   }
 
-  // Cohesive culinary vector illustration fallback when even cuisine photo cannot load
+  // Warm herb-green & saffron styled dish card (zero broken image icons)
+  const badgeText = isSweet
+    ? `${recipe.cuisine} Sweet`
+    : recipe.category || recipe.cuisine;
+
   return (
     <div
-      className={`relative flex flex-col justify-end overflow-hidden p-4 ${className}`}
+      className={`relative flex flex-col justify-between overflow-hidden p-4 ${className}`}
       style={{
-        background: `linear-gradient(145deg, ${recipe.accentColor}16 0%, ${recipe.accentColor}2C 100%)`,
+        background: isSweet
+          ? 'linear-gradient(135deg, #064E3B 0%, #1B7A43 48%, #B45309 100%)'
+          : 'linear-gradient(135deg, #1B7A43 0%, #156336 55%, #C05621 100%)',
       }}
     >
-      <svg
-        viewBox="0 0 240 160"
-        className="pointer-events-none absolute inset-0 h-full w-full opacity-90"
+      <div
+        className="pointer-events-none absolute -end-8 -top-8 h-32 w-32 rounded-full bg-[#FBBF24]/25 blur-xl"
         aria-hidden="true"
-      >
-        <circle cx="195" cy="40" r="54" fill={recipe.accentColor} opacity="0.14" />
-        <circle cx="48" cy="130" r="40" fill="#FBBF24" opacity="0.16" />
-        <ellipse cx="120" cy="96" rx="56" ry="20" fill="#FFFDF9" stroke={recipe.accentColor} strokeWidth="2" opacity="0.9" />
-        <path
-          d="M68 96 Q74 134 120 134 Q166 134 172 96"
-          fill="#FFFDF9"
-          stroke={recipe.accentColor}
-          strokeWidth="2"
-          opacity="0.92"
-        />
-        <ellipse cx="120" cy="96" rx="46" ry="13" fill={recipe.accentColor} opacity="0.72" />
-        <path d="M108 66 Q104 54 110 44" stroke="#F58220" strokeWidth="2.5" strokeLinecap="round" fill="none" />
-        <path d="M128 64 Q134 52 126 42" stroke="#FBBF24" strokeWidth="2.5" strokeLinecap="round" fill="none" />
-        <circle cx="108" cy="95" r="4" fill="#FFF8EE" opacity="0.85" />
-        <circle cx="132" cy="98" r="5" fill="#FBBF24" opacity="0.9" />
-        <path d="M118 89 C125 83, 134 87, 130 93 C124 96, 117 93, 118 89 Z" fill="#1B7A43" />
-      </svg>
+      />
+      <div
+        className="pointer-events-none absolute -bottom-10 -start-6 h-28 w-28 rounded-full bg-[#FEF3C7]/20 blur-lg"
+        aria-hidden="true"
+      />
+
+      <div className="relative z-10 flex items-center justify-between gap-2">
+        <span className="inline-flex items-center gap-1 rounded-full bg-white/18 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wide text-[#FEF3C7] backdrop-blur-xs">
+          {isSweet ? (
+            <Sparkles className="h-3 w-3 text-[#FBBF24]" aria-hidden="true" />
+          ) : (
+            <UtensilsCrossed className="h-3 w-3 text-[#FBBF24]" aria-hidden="true" />
+          )}
+          <span>{badgeText}</span>
+        </span>
+      </div>
 
       {!hideLabel && (
-        <div className="relative z-10 flex items-center gap-1.5 text-[11px] font-semibold text-[#1F2937]/80">
-          <UtensilsCrossed className="h-3.5 w-3.5" style={{color: recipe.accentColor}} aria-hidden="true" />
-          <span>{recipe.cuisine}</span>
+        <div className="relative z-10 mt-auto pt-4">
+          <p className="font-display text-base font-bold leading-snug text-white drop-shadow-xs line-clamp-2">
+            {recipe.title}
+          </p>
         </div>
       )}
     </div>

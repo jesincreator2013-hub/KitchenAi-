@@ -6,11 +6,13 @@ import {
   Camera,
   ChefHat,
   Compass,
+  Flag,
   Globe,
   GraduationCap,
   LifeBuoy,
   Mic,
   MicOff,
+  RefreshCw,
   Search,
   Settings,
   Sparkles,
@@ -18,6 +20,7 @@ import {
 } from 'lucide-react';
 import {ConfettiBurst} from './components/ConfettiBurst';
 import {RisingCakeOvenScene, SizzlingPanScene} from './components/CookingAnimations';
+import {ErrorBoundary} from './components/ErrorBoundary';
 import {LanguageModal} from './components/LanguageModal';
 import {KitchenBot2D} from './components/KitchenBot2D';
 import {RecipeVisual} from './components/RecipeVisual';
@@ -31,6 +34,7 @@ import {
   getLanguageEntry,
 } from './data/languages';
 import {STARTER_RECIPES} from './data/starterRecipes';
+import {VERIFIED_SWEETS} from './data/verifiedSweets';
 import {CookModeOverlay} from './features/CookModeOverlay';
 import {CookbooksView} from './features/CookbooksView';
 import {Course30View} from './features/Course30View';
@@ -52,10 +56,16 @@ import {extractRecipeSeedFromChapter} from './services/cookbookService';
 import {DEFAULT_EQUIPMENT} from './services/equipmentService';
 import {clearTranslationCache, getCachedLabels} from './services/i18nCache';
 import {resetLocalQwenStartupFlag} from './services/localQwenService';
+import {reportWrongRecipe, runLiveWebRecipeSearch} from './services/recipeDb';
 import {calculateRecipeCost, formatCurrency} from './services/pricingMath';
 import {
-  fetchCloudRecipeChunk,
-  fetchTheMealDBCatalog,
+  subscribeDbFallbackNotice,
+  syncCourseProgressToBackend,
+  syncSavedRecipeToBackend,
+} from './services/recipeDb';
+import {safeStorage} from './utils/safeStorage';
+import {isAbortError, isTimeoutError, TIMEOUT_USER_MESSAGE} from './utils/safeFetch';
+import {
   getCachedExternalRecipes,
   inferContinent,
   searchTheMealDBLive,
@@ -96,7 +106,49 @@ const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
   pitch: 1,
 };
 
-function annotateContinent(recipe: Recipe): Recipe {
+function sanitizeRecipe(recipe: Recipe): Recipe {
+  const safeIngredients = Array.isArray(recipe.ingredients)
+    ? recipe.ingredients.filter((it) => it && typeof it === 'object')
+    : [];
+  const safeSteps = Array.isArray(recipe.steps)
+    ? recipe.steps.filter((st) => st && typeof st === 'object')
+    : [];
+  const safeLocalized =
+    recipe.localizedTitles && typeof recipe.localizedTitles === 'object'
+      ? recipe.localizedTitles
+      : {};
+  const safeNutrition = {
+    calories: 340,
+    proteinG: 14,
+    carbsG: 38,
+    fatG: 12,
+    fiberG: 4,
+    oilLevel: 'balanced' as const,
+    sugarLevel: 'balanced' as const,
+    ...(recipe.nutrition && typeof recipe.nutrition === 'object' ? recipe.nutrition : {}),
+  };
+
+  return {
+    ...recipe,
+    title: String(recipe.title || 'Home-Cooked Dish'),
+    localizedTitles: safeLocalized,
+    cuisine: recipe.cuisine || 'Global',
+    difficulty: recipe.difficulty || 'Easy',
+    prepMinutes: Number.isFinite(Number(recipe.prepMinutes)) ? Number(recipe.prepMinutes) : 10,
+    cookMinutes: Number.isFinite(Number(recipe.cookMinutes)) ? Number(recipe.cookMinutes) : 20,
+    baseServings: Math.max(1, Number(recipe.baseServings) || 2),
+    description: String(recipe.description || ''),
+    ingredients: safeIngredients,
+    steps: safeSteps,
+    nutrition: safeNutrition,
+    videoTutorials: Array.isArray(recipe.videoTutorials) ? recipe.videoTutorials : [],
+    tags: Array.isArray(recipe.tags) ? recipe.tags : [],
+    confirmedCount: Number.isFinite(Number(recipe.confirmedCount)) ? Number(recipe.confirmedCount) : 1,
+  };
+}
+
+function annotateContinent(rawRecipe: Recipe): Recipe {
+  const recipe = sanitizeRecipe(rawRecipe);
   if (recipe.continent) return recipe;
   const titleLower = recipe.title.toLowerCase();
   if (titleLower.includes('tiramisu') || recipe.cuisine === 'Italian') {
@@ -115,19 +167,20 @@ function annotateContinent(recipe: Recipe): Recipe {
 }
 
 function loadJSON<T>(key: string, fallback: T): T {
-  try {
-    const raw = localStorage.getItem(key);
-    return raw ? (JSON.parse(raw) as T) : fallback;
-  } catch {
-    return fallback;
-  }
+  return safeStorage.get<T>(key, fallback);
 }
 
 export default function App() {
   const isOnline = useOnlineStatus();
+  const [dbFallbackActive, setDbFallbackActive] = useState(false);
+
+  useEffect(() => {
+    return subscribeDbFallbackNotice(setDbFallbackActive);
+  }, []);
 
   const [activeTab, setActiveTab] = useState<AppTab>('discover');
-  const [cuisineFilter, setCuisineFilter] = useState<CuisineType | 'All'>('All');
+  const [cuisineFilter, setCuisineFilter] = useState<CuisineType | 'All' | 'Sweets & Desserts'>('All');
+  const [sweetsSubFilter, setSweetsSubFilter] = useState<'all' | 'Sri Lankan' | 'Indian'>('all');
   const [continentFilter, setContinentFilter] = useState<ContinentType | 'All'>('All');
   const [searchQuery, setSearchQuery] = useState('');
   const [semanticOrder, setSemanticOrder] = useState<string[] | null>(null);
@@ -135,7 +188,7 @@ export default function App() {
 
   const [prefs, setPrefs] = useState<UserPreferences>(() => {
     resetLocalQwenStartupFlag();
-    const loaded = loadJSON<UserPreferences>(STORAGE_KEYS.prefs, {
+    const defaults: UserPreferences = {
       countryCode: detectDefaultCountry(),
       languageCode: detectDefaultLanguage(),
       spiceLevel: 'Medium',
@@ -146,33 +199,57 @@ export default function App() {
       aiEffort: 'fast',
       voiceSettings: DEFAULT_VOICE_SETTINGS,
       equipment: DEFAULT_EQUIPMENT,
-    });
+    };
+    const loaded = loadJSON<Partial<UserPreferences>>(STORAGE_KEYS.prefs, defaults);
+    const safeLoaded = loaded && typeof loaded === 'object' ? loaded : {};
     return {
-      ...loaded,
-      aiRuntimeMode: loaded.aiRuntimeMode || 'gemini-studio',
-      aiEffort: loaded.aiEffort || 'fast',
-      voiceSettings: loaded.voiceSettings ?? DEFAULT_VOICE_SETTINGS,
-      equipment: Array.isArray(loaded.equipment) ? loaded.equipment : DEFAULT_EQUIPMENT,
+      ...defaults,
+      ...safeLoaded,
+      customPrices:
+        safeLoaded.customPrices && typeof safeLoaded.customPrices === 'object'
+          ? safeLoaded.customPrices
+          : {},
+      aiRuntimeMode: safeLoaded.aiRuntimeMode || 'gemini-studio',
+      aiEffort: safeLoaded.aiEffort || 'fast',
+      voiceSettings:
+        safeLoaded.voiceSettings && typeof safeLoaded.voiceSettings === 'object'
+          ? {...DEFAULT_VOICE_SETTINGS, ...safeLoaded.voiceSettings}
+          : DEFAULT_VOICE_SETTINGS,
+      equipment: Array.isArray(safeLoaded.equipment) ? safeLoaded.equipment : DEFAULT_EQUIPMENT,
     };
   });
 
-  const [savedIds, setSavedIds] = useState<string[]>(() => loadJSON<string[]>(STORAGE_KEYS.saved, []));
-  const [verifiedMap, setVerifiedMap] = useState<Record<string, VerifiedRecipeRecord>>(() =>
-    loadJSON<Record<string, VerifiedRecipeRecord>>(STORAGE_KEYS.verified, {})
-  );
-  const [generatedRecipes, setGeneratedRecipes] = useState<Recipe[]>(() =>
-    loadJSON<Recipe[]>(STORAGE_KEYS.generated, [])
-  );
+  const [savedIds, setSavedIds] = useState<string[]>(() => {
+    const val = loadJSON<unknown>(STORAGE_KEYS.saved, []);
+    return Array.isArray(val) ? val.filter((x): x is string => typeof x === 'string') : [];
+  });
+  const [verifiedMap, setVerifiedMap] = useState<Record<string, VerifiedRecipeRecord>>(() => {
+    const val = loadJSON<unknown>(STORAGE_KEYS.verified, {});
+    return val && typeof val === 'object' && !Array.isArray(val)
+      ? (val as Record<string, VerifiedRecipeRecord>)
+      : {};
+  });
+  const [generatedRecipes, setGeneratedRecipes] = useState<Recipe[]>(() => {
+    const val = loadJSON<unknown>(STORAGE_KEYS.generated, []);
+    return Array.isArray(val)
+      ? val.filter((r): r is Recipe => Boolean(r && typeof r === 'object' && typeof (r as Recipe).id === 'string'))
+      : [];
+  });
   const [externalRecipes, setExternalRecipes] = useState<Recipe[]>(() =>
     getCachedExternalRecipes()
   );
-  const [loadingCatalog, setLoadingCatalog] = useState(false);
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [generatingFromSearch, setGeneratingFromSearch] = useState(false);
+  const semanticAbortRef = useRef<AbortController | null>(null);
 
-  const [courseProgress, setCourseProgress] = useState<CourseProgress>(() =>
-    loadJSON<CourseProgress>(STORAGE_KEYS.course, DEFAULT_COURSE_PROGRESS)
-  );
+  const [courseProgress, setCourseProgress] = useState<CourseProgress>(() => {
+    const val = loadJSON<Partial<CourseProgress>>(STORAGE_KEYS.course, DEFAULT_COURSE_PROGRESS);
+    return {
+      completedDays: Array.isArray(val?.completedDays) ? val.completedDays : [],
+      streakCount: typeof val?.streakCount === 'number' ? val.streakCount : 0,
+      lastCompletedDate: typeof val?.lastCompletedDate === 'string' ? val.lastCompletedDate : null,
+    };
+  });
 
   const [labels, setLabels] = useState<UILabels>(
     () => getCachedLabels(prefs.languageCode) ?? UI_LABELS.en
@@ -201,57 +278,43 @@ export default function App() {
     for (const r of [
       ...generatedRecipes,
       ...STARTER_RECIPES,
+      ...VERIFIED_SWEETS,
       ...CONTINENT_RECIPES,
       ...BAKING_RECIPES,
       ...externalRecipes,
     ]) {
+      if (!r || typeof r !== 'object' || !r.id || !r.title) continue;
       if (!seen.has(r.id)) {
         seen.add(r.id);
-        combined.push(annotateContinent(r));
+        try {
+          combined.push(annotateContinent(r));
+        } catch {
+          // skip corrupt cached item
+        }
       }
     }
     return combined;
   }, [generatedRecipes, externalRecipes]);
 
-  // Sync persistence to localStorage
+  // Sync persistence via safeStorage
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEYS.prefs, JSON.stringify(prefs));
-    } catch {
-      // ignore
-    }
+    safeStorage.set(STORAGE_KEYS.prefs, prefs);
   }, [prefs]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEYS.saved, JSON.stringify(savedIds));
-    } catch {
-      // ignore
-    }
+    safeStorage.set(STORAGE_KEYS.saved, savedIds);
   }, [savedIds]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEYS.verified, JSON.stringify(verifiedMap));
-    } catch {
-      // ignore
-    }
+    safeStorage.set(STORAGE_KEYS.verified, verifiedMap);
   }, [verifiedMap]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEYS.generated, JSON.stringify(generatedRecipes.slice(0, 12)));
-    } catch {
-      // ignore
-    }
+    safeStorage.set(STORAGE_KEYS.generated, generatedRecipes.slice(0, 12));
   }, [generatedRecipes]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEYS.course, JSON.stringify(courseProgress));
-    } catch {
-      // ignore
-    }
+    safeStorage.set(STORAGE_KEYS.course, courseProgress);
   }, [courseProgress]);
 
   // Reset pagination when filters/search change
@@ -264,29 +327,20 @@ export default function App() {
     window.scrollTo({top: 0});
   }, [activeTab]);
 
-  // Background fetch of live TheMealDB catalog + optional Cloud CDN chunk
+  // Live debounced TheMealDB dish lookup (400ms) with clean AbortController cancellation
   useEffect(() => {
-    if (!isOnline) return;
-    let cancelled = false;
-    setLoadingCatalog(true);
+    const q = searchQuery.trim();
+    if (q.length < 3 || !isOnline || prefs.aiRuntimeMode === 'offline-deterministic') return;
 
-    Promise.allSettled([
-      fetchTheMealDBCatalog(prefs.languageCode),
-      fetchCloudRecipeChunk(1),
-    ])
-      .then((results) => {
-        if (cancelled) return;
-        const merged: Recipe[] = [];
-        for (const res of results) {
-          if (res.status === 'fulfilled' && Array.isArray(res.value)) {
-            merged.push(...res.value);
-          }
-        }
-        if (merged.length > 0) {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void searchTheMealDBLive(q, prefs.languageCode, controller.signal)
+        .then((res) => {
+          if (controller.signal.aborted || res.recipes.length === 0) return;
           setExternalRecipes((prev) => {
             const seen = new Set(prev.map((r) => r.id));
             const next = [...prev];
-            for (const item of merged) {
+            for (const item of res.recipes) {
               if (!seen.has(item.id)) {
                 seen.add(item.id);
                 next.push(item);
@@ -294,45 +348,23 @@ export default function App() {
             }
             return next;
           });
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingCatalog(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [isOnline, prefs.languageCode]);
-
-  // Live debounced TheMealDB dish lookup whenever user searches for a dish in Discover
-  useEffect(() => {
-    const q = searchQuery.trim();
-    if (q.length < 3 || !isOnline || prefs.aiRuntimeMode === 'offline-deterministic') return;
-
-    let cancelled = false;
-    const timer = window.setTimeout(() => {
-      void searchTheMealDBLive(q, prefs.languageCode).then((res) => {
-        if (cancelled || res.recipes.length === 0) return;
-        setExternalRecipes((prev) => {
-          const seen = new Set(prev.map((r) => r.id));
-          const next = [...prev];
-          for (const item of res.recipes) {
-            if (!seen.has(item.id)) {
-              seen.add(item.id);
-              next.push(item);
-            }
-          }
-          return next;
+        })
+        .catch(() => {
+          // Ignore aborted or failed background lookups
         });
-      });
-    }, 420);
+    }, 400);
 
     return () => {
-      cancelled = true;
       window.clearTimeout(timer);
+      controller.abort();
     };
   }, [searchQuery, isOnline, prefs.languageCode, prefs.aiRuntimeMode]);
+
+  useEffect(() => {
+    return () => {
+      semanticAbortRef.current?.abort();
+    };
+  }, []);
 
   // Apply RTL mirroring + document lang attribute
   useEffect(() => {
@@ -415,24 +447,35 @@ export default function App() {
     setSavedIds((prev) => {
       const exists = prev.includes(recipe.id);
       showToast(exists ? 'Removed from bookmarks' : 'Saved for offline cooking');
+      void syncSavedRecipeToBackend({
+        recipeId: recipe.id,
+        title: recipe.localizedTitles?.[prefs.languageCode] ?? recipe.title,
+        remove: exists,
+      });
       return exists ? prev.filter((id) => id !== recipe.id) : [recipe.id, ...prev];
     });
   };
 
   const handleConfirmTasty = (recipe: Recipe) => {
     setConfettiKey((k) => k + 1);
+    const title = recipe.localizedTitles?.[prefs.languageCode] ?? recipe.title;
     setVerifiedMap((prev) => {
       const existing = prev[recipe.id];
       return {
         ...prev,
         [recipe.id]: {
           recipeId: recipe.id,
-          title: recipe.localizedTitles[prefs.languageCode] ?? recipe.title,
+          title,
           confirmedAt: new Date().toISOString(),
           count: (existing?.count ?? 0) + 1,
           recipe,
         },
       };
+    });
+    void syncSavedRecipeToBackend({
+      recipeId: recipe.id,
+      title,
+      confirmedTasty: true,
     });
     showToast('Added to My Verified Recipes!');
   };
@@ -457,16 +500,17 @@ export default function App() {
     const todayIso = new Date().toISOString().slice(0, 10);
     setConfettiKey((k) => k + 1);
     setCourseProgress((prev) => computeCourseStreak(prev, day, todayIso));
+    void syncCourseProgressToBackend(day, true);
     showToast(`Day ${day} complete!`);
   };
 
   const handleResetStorage = () => {
     clearTranslationCache();
-    localStorage.removeItem(STORAGE_KEYS.prefs);
-    localStorage.removeItem(STORAGE_KEYS.saved);
-    localStorage.removeItem(STORAGE_KEYS.verified);
-    localStorage.removeItem(STORAGE_KEYS.generated);
-    localStorage.removeItem(STORAGE_KEYS.course);
+    safeStorage.remove(STORAGE_KEYS.prefs);
+    safeStorage.remove(STORAGE_KEYS.saved);
+    safeStorage.remove(STORAGE_KEYS.verified);
+    safeStorage.remove(STORAGE_KEYS.generated);
+    safeStorage.remove(STORAGE_KEYS.course);
     setSavedIds([]);
     setVerifiedMap({});
     setGeneratedRecipes([]);
@@ -530,18 +574,34 @@ export default function App() {
         languageName: currentLang.englishName,
         countryCode: prefs.countryCode,
         currencyCode: currentCountry.currencyCode,
-        cuisine: cuisineFilter,
+        cuisine: cuisineFilter === 'Sweets & Desserts' ? 'Sweets' : cuisineFilter,
         spiceLevel: prefs.spiceLevel,
         mealGoal: prefs.mealGoal,
         inventFusion: false,
         runtimeMode: prefs.aiRuntimeMode,
-        aiEffort: prefs.aiEffort ?? 'fast',
+        aiEffort: prefs.aiEffort === 'deep' ? 'deep' : 'balanced',
         nvidiaModelId: prefs.nvidiaModelId,
         onProgress: (msg) => setSearchGenProgress(msg),
       });
+      if (result.aborted) return;
+      if (result.failed || !result.recipe) {
+        showToast(
+          result.timedOut
+            ? TIMEOUT_USER_MESSAGE
+            : result.error || 'Could not generate a verified recipe right now — please retry.'
+        );
+        return;
+      }
       handleSaveGenerated(result.recipe);
       setSelectedRecipe(result.recipe);
       showToast(result.notice || `Ready via ${result.engineUsed}`);
+    } catch (err) {
+      if (isAbortError(err)) return;
+      showToast(
+        isTimeoutError(err)
+          ? TIMEOUT_USER_MESSAGE
+          : 'Could not generate a verified recipe right now — please retry.'
+      );
     } finally {
       setGeneratingFromSearch(false);
     }
@@ -554,31 +614,79 @@ export default function App() {
   ) => {
     const seed = extractRecipeSeedFromChapter(chapterText, bookTitle);
     triggerHaptic('medium');
-    const result = await generateKitchenRecipe({
-      ingredients: seed.ingredients,
-      freeText: seed.promptText,
-      dishQuery: seed.dishTitle || chapterTitle,
-      preferInternetLookup: false,
-      languageCode: prefs.languageCode,
-      languageName: currentLang.englishName,
-      countryCode: prefs.countryCode,
-      currencyCode: currentCountry.currencyCode,
-      cuisine: 'Global',
-      spiceLevel: prefs.spiceLevel,
-      mealGoal: prefs.mealGoal,
-      inventFusion: false,
-      runtimeMode: prefs.aiRuntimeMode,
-      aiEffort: prefs.aiEffort ?? 'fast',
-      nvidiaModelId: prefs.nvidiaModelId,
+    try {
+      const result = await generateKitchenRecipe({
+        ingredients: seed.ingredients,
+        freeText: seed.promptText,
+        dishQuery: seed.dishTitle || chapterTitle,
+        preferInternetLookup: false,
+        languageCode: prefs.languageCode,
+        languageName: currentLang.englishName,
+        countryCode: prefs.countryCode,
+        currencyCode: currentCountry.currencyCode,
+        cuisine: 'Global',
+        spiceLevel: prefs.spiceLevel,
+        mealGoal: prefs.mealGoal,
+        inventFusion: false,
+        runtimeMode: prefs.aiRuntimeMode,
+        aiEffort: prefs.aiEffort === 'deep' ? 'deep' : 'balanced',
+        nvidiaModelId: prefs.nvidiaModelId,
+      });
+      if (result.aborted) return;
+      if (result.failed || !result.recipe) {
+        showToast(
+          result.timedOut
+            ? TIMEOUT_USER_MESSAGE
+            : result.error || 'Could not extract a verified recipe right now — please retry.'
+        );
+        return;
+      }
+      handleSaveGenerated(result.recipe);
+      setSelectedRecipe(result.recipe);
+      showToast(`Extracted "${result.recipe.title}" into KitchenAI`);
+    } catch (err) {
+      if (!isAbortError(err)) {
+        showToast(
+          isTimeoutError(err)
+            ? TIMEOUT_USER_MESSAGE
+            : 'Could not extract a verified recipe right now — please retry.'
+        );
+      }
+    }
+  };
+
+  const handleQuickRecheckCard = async (recipe: Recipe) => {
+    if (!isOnline) {
+      showToast('Go online to re-check this recipe against web sources.');
+      return;
+    }
+    showToast(`Re-checking "${recipe.title}" from web...`);
+    const data = await runLiveWebRecipeSearch(recipe.title);
+    if (!data || (data.meals.length === 0 && data.snippets.length === 0)) {
+      showToast(`No extra web references found for "${recipe.title}".`);
+      return;
+    }
+    showToast(
+      `Verified "${recipe.title}" (${data.meals.length} meal + ${data.snippets.length} web refs).`
+    );
+  };
+
+  const handleQuickReportCard = async (recipe: Recipe) => {
+    const ok = await reportWrongRecipe({
+      recipeId: recipe.id,
+      title: recipe.title,
+      reason: 'User flagged recipe card as inaccurate.',
     });
-    handleSaveGenerated(result.recipe);
-    setSelectedRecipe(result.recipe);
-    showToast(`Extracted "${result.recipe.title}" into KitchenAI`);
+    showToast(
+      ok
+        ? `Reported "${recipe.title}" for review.`
+        : `Noted "${recipe.title}" for review locally.`
+    );
   };
 
   const openLiveChef = (recipe?: Recipe) => {
     setLiveChefRecipeTitle(
-      recipe ? recipe.localizedTitles[prefs.languageCode] ?? recipe.title : undefined
+      recipe ? recipe.localizedTitles?.[prefs.languageCode] ?? recipe.title : undefined
     );
     setLiveChefOpen(true);
   };
@@ -586,39 +694,57 @@ export default function App() {
   const handleSmartSemanticSearch = async () => {
     const q = searchQuery.trim();
     if (!q || !isOnline) return;
+    semanticAbortRef.current?.abort();
+    const controller = new AbortController();
+    semanticAbortRef.current = controller;
+
     setIsSmartSearching(true);
     try {
       const rankedIds = await semanticMatchRecipes(
         q,
         allRecipes.map((r) => ({
           id: r.id,
-          text: `${r.title} ${r.cuisine} ${r.description} ${r.ingredients.map((i) => i.name).join(' ')}`,
-        }))
+          text: `${r.title} ${r.cuisine} ${r.description} ${(r.ingredients ?? []).map((i) => i.name).join(' ')}`,
+        })),
+        controller.signal
       );
+      if (controller.signal.aborted) return;
       setSemanticOrder(rankedIds);
       showToast('Sorted by smart match');
-    } catch {
+    } catch (err) {
+      if (isAbortError(err) || controller.signal.aborted) return;
       setSemanticOrder(null);
       showToast('Showing instant local matches');
     } finally {
-      setIsSmartSearching(false);
+      if (semanticAbortRef.current === controller) {
+        setIsSmartSearching(false);
+      }
     }
   };
 
   const filteredRecipes = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     let list = allRecipes.filter((r) => {
-      if (cuisineFilter !== 'All' && r.cuisine !== cuisineFilter) return false;
+      if (cuisineFilter === 'Sweets & Desserts') {
+        const isSweetOrDessert =
+          r.category === 'Sweets' || r.cuisine === 'Sweets' || r.cuisine === 'Cakes & Baking';
+        if (!isSweetOrDessert) return false;
+        if (sweetsSubFilter === 'Sri Lankan' && r.cuisine !== 'Sri Lankan') return false;
+        if (sweetsSubFilter === 'Indian' && r.cuisine !== 'Indian') return false;
+      } else if (cuisineFilter !== 'All' && r.cuisine !== cuisineFilter) {
+        return false;
+      }
       if (continentFilter !== 'All' && r.continent !== continentFilter) return false;
       if (!q || semanticOrder) return true;
       const hay = [
         r.title,
-        ...Object.values(r.localizedTitles),
+        ...Object.values(r.localizedTitles ?? {}),
         r.description,
         r.cuisine,
+        r.category ?? '',
         r.continent ?? '',
         r.regionLabel ?? '',
-        ...r.ingredients.map((i) => i.name),
+        ...(r.ingredients ?? []).map((i) => i.name),
       ]
         .join(' ')
         .toLowerCase();
@@ -630,7 +756,7 @@ export default function App() {
       list = [...list].sort((a, b) => (rankMap.get(a.id) ?? 999) - (rankMap.get(b.id) ?? 999));
     }
     return list;
-  }, [allRecipes, cuisineFilter, continentFilter, searchQuery, semanticOrder]);
+  }, [allRecipes, cuisineFilter, sweetsSubFilter, continentFilter, searchQuery, semanticOrder]);
 
   const savedRecipes = useMemo(
     () => allRecipes.filter((r) => savedIds.includes(r.id)),
@@ -767,6 +893,19 @@ export default function App() {
             </div>
           )}
 
+          {isOnline && dbFallbackActive && (
+            <div className="mb-4 flex items-center justify-between gap-2 rounded-2xl bg-[#FFFBEB] px-4 py-2 text-xs font-medium text-[#92400E] border border-[#FDE68A]">
+              <span>Local preview mode — using built-in browser recipes while backend reconnects.</span>
+              <button
+                type="button"
+                onClick={() => setDbFallbackActive(false)}
+                className="shrink-0 font-bold underline"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
           {translatingLang && (
             <p className="mb-3 text-xs font-medium text-[#1B7A43]">
               Preparing {currentLang.nativeName} interface pack (English shown while caching)...
@@ -893,7 +1032,17 @@ export default function App() {
 
                 {/* Cuisine Filter Bar with layoutId highlight */}
                 <div className="flex gap-1.5 overflow-x-auto pb-1">
-                  {(['All', 'Sri Lankan', 'South Asian', 'Italian', 'Fusion', 'Cakes & Baking', 'Global'] as const).map((c) => {
+                  {([
+                    'All',
+                    'Sri Lankan',
+                    'Indian',
+                    'South Asian',
+                    'Sweets & Desserts',
+                    'Italian',
+                    'Fusion',
+                    'Cakes & Baking',
+                    'Global',
+                  ] as const).map((c) => {
                     const active = cuisineFilter === c;
                     return (
                       <button
@@ -902,6 +1051,7 @@ export default function App() {
                         onClick={() => {
                           triggerHaptic('light');
                           setCuisineFilter(c);
+                          if (c !== 'Sweets & Desserts') setSweetsSubFilter('all');
                         }}
                         className={`relative shrink-0 whitespace-nowrap rounded-xl px-4 py-2.5 text-xs font-bold transition min-h-[42px] ${
                           active ? 'text-white' : 'bg-white text-[#5C6573] border border-[#EFE6D5] hover:text-[#1F2937]'
@@ -919,6 +1069,39 @@ export default function App() {
                     );
                   })}
                 </div>
+
+                {/* Sweets & Desserts Sub-Chips */}
+                {cuisineFilter === 'Sweets & Desserts' && (
+                  <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-[#FDE68A] bg-[#FFFBEB] px-4 py-3">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-[#92400E] me-1">
+                      Sweets Collection:
+                    </span>
+                    {([
+                      {id: 'all', label: 'All Sweets'},
+                      {id: 'Sri Lankan', label: 'Sri Lankan Sweets'},
+                      {id: 'Indian', label: 'Indian Mithai'},
+                    ] as const).map((sub) => {
+                      const active = sweetsSubFilter === sub.id;
+                      return (
+                        <button
+                          key={sub.id}
+                          type="button"
+                          onClick={() => {
+                            triggerHaptic('light');
+                            setSweetsSubFilter(sub.id);
+                          }}
+                          className={`rounded-xl px-3.5 py-2 text-xs font-bold transition min-h-[36px] ${
+                            active
+                              ? 'bg-[#B45309] text-white shadow-xs'
+                              : 'bg-white text-[#78350F] border border-[#FDE68A] hover:border-[#B45309]'
+                          }`}
+                        >
+                          {sub.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
                 {/* Continent Collections Filter Bar */}
                 <div className="space-y-1.5">
                   <p className="text-[11px] font-bold uppercase tracking-wider text-[#5C6573]">
@@ -975,7 +1158,6 @@ export default function App() {
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#5C6573]">
                   <p className="font-medium tabular-nums">
                     Showing {visibleRecipes.length} of {filteredRecipes.length} recipes
-                    {loadingCatalog ? ' · syncing global catalog...' : ''}
                   </p>
                   {searchQuery.trim() && (
                     <button
@@ -1039,9 +1221,9 @@ export default function App() {
                           {},
                           prefs.customPrices
                         );
-                        const title = recipe.localizedTitles[prefs.languageCode] ?? recipe.title;
+                        const title = recipe.localizedTitles?.[prefs.languageCode] ?? recipe.title;
                         const saved = savedIds.includes(recipe.id);
-                        const hasItalianSwap = recipe.ingredients.some((i) => i.importedItalian);
+                        const hasItalianSwap = (recipe.ingredients ?? []).some((i) => i.importedItalian);
 
                         return (
                           <motion.article
@@ -1065,7 +1247,7 @@ export default function App() {
                                 <div className="flex flex-wrap items-center justify-between gap-1.5 text-xs font-medium text-[#5C6573]">
                                   <p>
                                     {recipe.cuisine} · {recipe.prepMinutes + recipe.cookMinutes} min ·{' '}
-                                    <span className="tabular-nums">{recipe.nutrition.calories} kcal</span>
+                                    <span className="tabular-nums">{recipe.nutrition?.calories ?? 340} kcal</span>
                                   </p>
                                   {recipe.engineUsed && (
                                     <span className="rounded-md bg-[#1B7A43]/10 px-1.5 py-0.5 text-[10px] font-semibold text-[#1B7A43]">
@@ -1097,6 +1279,24 @@ export default function App() {
                                 </div>
                               </div>
                             </button>
+                            <div className="flex items-center justify-between gap-2 border-t border-[#EFE6D5]/80 bg-[#FFFDF9] px-4 py-2">
+                              <button
+                                type="button"
+                                onClick={() => void handleQuickRecheckCard(recipe)}
+                                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold text-[#1E40AF] hover:bg-[#EFF6FF] transition"
+                              >
+                                <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                                <span>Re-check Web</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleQuickReportCard(recipe)}
+                                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold text-[#B91C1C] hover:bg-[#FEF2F2] transition"
+                              >
+                                <Flag className="h-3 w-3" aria-hidden="true" />
+                                <span>Report</span>
+                              </button>
+                            </div>
                           </motion.article>
                         );
                       })}
@@ -1120,80 +1320,90 @@ export default function App() {
           )}
 
           {activeTab === 'kitchen-ai' && (
-            <KitchenAIView
-              labels={labels}
-              languageCode={prefs.languageCode}
-              countryCode={prefs.countryCode}
-              onUpdateCountryCode={(code) => updatePrefs({countryCode: code})}
-              spiceLevel={prefs.spiceLevel}
-              defaultMealGoal={prefs.mealGoal}
-              equipment={prefs.equipment ?? DEFAULT_EQUIPMENT}
-              onUpdateEquipment={(next) => updatePrefs({equipment: next})}
-              voiceSettings={prefs.voiceSettings ?? DEFAULT_VOICE_SETTINGS}
-              onUpdateVoiceSettings={(next) => updatePrefs({voiceSettings: next})}
-              onOpenLanguageModal={() => setLanguageModalOpen(true)}
-              onOpenLiveChef={() => openLiveChef()}
-              aiRuntimeMode={prefs.aiRuntimeMode}
-              aiEffort={prefs.aiEffort ?? 'fast'}
-              onUpdateAiEffort={(effort) => updatePrefs({aiEffort: effort})}
-              nvidiaModelId={prefs.nvidiaModelId}
-              reduceAnimations={prefs.reduceAnimations}
-              onOpenRecipe={(r, initServings) => {
-                setSelectedRecipeServings(initServings);
-                setSelectedRecipe(r);
-              }}
-              onSaveGenerated={handleSaveGenerated}
-            />
+            <ErrorBoundary sectionName="KitchenAI Chat">
+              <KitchenAIView
+                labels={labels}
+                languageCode={prefs.languageCode}
+                countryCode={prefs.countryCode}
+                onUpdateCountryCode={(code) => updatePrefs({countryCode: code})}
+                spiceLevel={prefs.spiceLevel}
+                defaultMealGoal={prefs.mealGoal}
+                equipment={prefs.equipment ?? DEFAULT_EQUIPMENT}
+                onUpdateEquipment={(next) => updatePrefs({equipment: next})}
+                voiceSettings={prefs.voiceSettings ?? DEFAULT_VOICE_SETTINGS}
+                onUpdateVoiceSettings={(next) => updatePrefs({voiceSettings: next})}
+                onOpenLanguageModal={() => setLanguageModalOpen(true)}
+                onOpenLiveChef={() => openLiveChef()}
+                aiRuntimeMode={prefs.aiRuntimeMode}
+                aiEffort={prefs.aiEffort ?? 'fast'}
+                onUpdateAiEffort={(effort) => updatePrefs({aiEffort: effort})}
+                nvidiaModelId={prefs.nvidiaModelId}
+                reduceAnimations={prefs.reduceAnimations}
+                onOpenRecipe={(r, initServings) => {
+                  setSelectedRecipeServings(initServings);
+                  setSelectedRecipe(r);
+                }}
+                onSaveGenerated={handleSaveGenerated}
+              />
+            </ErrorBoundary>
           )}
 
           {activeTab === 'course' && (
-            <Course30View
-              languageCode={prefs.languageCode}
-              progress={courseProgress}
-              voiceSettings={prefs.voiceSettings ?? DEFAULT_VOICE_SETTINGS}
-              onUpdateVoiceSettings={(next) => updatePrefs({voiceSettings: next})}
-              reduceAnimations={prefs.reduceAnimations}
-              onCompleteDay={handleCompleteCourseDay}
-              onOpenPracticeRecipe={(recipeId) => {
-                const found =
-                  (recipeId ? allRecipes.find((r) => r.id === recipeId) : undefined) ??
-                  STARTER_RECIPES[0];
-                if (found) setSelectedRecipe(found);
-              }}
-            />
+            <ErrorBoundary sectionName="30-Day Course & Voice">
+              <Course30View
+                languageCode={prefs.languageCode}
+                progress={courseProgress}
+                voiceSettings={prefs.voiceSettings ?? DEFAULT_VOICE_SETTINGS}
+                onUpdateVoiceSettings={(next) => updatePrefs({voiceSettings: next})}
+                reduceAnimations={prefs.reduceAnimations}
+                onCompleteDay={handleCompleteCourseDay}
+                onOpenPracticeRecipe={(recipeId) => {
+                  const found =
+                    (recipeId ? allRecipes.find((r) => r.id === recipeId) : undefined) ??
+                    STARTER_RECIPES[0];
+                  if (found) setSelectedRecipe(found);
+                }}
+              />
+            </ErrorBoundary>
           )}
 
           {activeTab === 'cookbooks' && (
-            <CookbooksView
-              isOnline={isOnline}
-              languageCode={prefs.languageCode}
-              voiceSettings={prefs.voiceSettings ?? DEFAULT_VOICE_SETTINGS}
-              onBack={() => setActiveTab('discover')}
-              onExtractRecipe={handleExtractRecipeFromBook}
-            />
+            <ErrorBoundary sectionName="Cookbooks">
+              <CookbooksView
+                isOnline={isOnline}
+                languageCode={prefs.languageCode}
+                voiceSettings={prefs.voiceSettings ?? DEFAULT_VOICE_SETTINGS}
+                onBack={() => setActiveTab('discover')}
+                onExtractRecipe={handleExtractRecipeFromBook}
+              />
+            </ErrorBoundary>
           )}
 
           {activeTab === 'saved' && (
-            <SavedView
-              labels={labels}
-              languageCode={prefs.languageCode}
-              isOnline={isOnline}
-              savedRecipes={savedRecipes}
-              verifiedRecords={verifiedList}
-              reduceAnimations={prefs.reduceAnimations}
-              onOpenRecipe={(r) => setSelectedRecipe(r)}
-              onGoDiscover={() => setActiveTab('discover')}
-              onOpenCookbooks={() => setActiveTab('cookbooks')}
-            />
+            <ErrorBoundary sectionName="Saved Recipes">
+              <SavedView
+                labels={labels}
+                languageCode={prefs.languageCode}
+                isOnline={isOnline}
+                savedRecipes={savedRecipes}
+                verifiedRecords={verifiedList}
+                reduceAnimations={prefs.reduceAnimations}
+                onOpenRecipe={(r) => setSelectedRecipe(r)}
+                onGoDiscover={() => setActiveTab('discover')}
+                onOpenCookbooks={() => setActiveTab('cookbooks')}
+              />
+            </ErrorBoundary>
           )}
 
           {activeTab === 'settings' && (
-            <SettingsView
-              prefs={prefs}
-              onUpdatePrefs={updatePrefs}
-              onOpenLanguageModal={() => setLanguageModalOpen(true)}
-              onResetStorage={handleResetStorage}
-            />
+            <ErrorBoundary sectionName="Settings & Health">
+              <SettingsView
+                prefs={prefs}
+                onUpdatePrefs={updatePrefs}
+                onOpenLanguageModal={() => setLanguageModalOpen(true)}
+                onResetStorage={handleResetStorage}
+              />
+            </ErrorBoundary>
           )}
         </main>
 
@@ -1271,88 +1481,116 @@ export default function App() {
         {/* Recipe Detail Modal */}
         <AnimatePresence>
           {selectedRecipe && !cookModeState && (
-            <RecipeDetailModal
-              recipe={selectedRecipe}
-              labels={labels}
-              languageCode={prefs.languageCode}
-              countryCode={prefs.countryCode}
-              customPrices={prefs.customPrices}
-              initialServings={selectedRecipeServings}
-              equipment={prefs.equipment ?? DEFAULT_EQUIPMENT}
-              onUpdateEquipment={(next) => updatePrefs({equipment: next})}
-              voiceSettings={prefs.voiceSettings ?? DEFAULT_VOICE_SETTINGS}
-              aiEffort={prefs.aiEffort ?? 'fast'}
-              mcpWorkerUrl={prefs.mcpWorkerUrl}
-              isOnline={isOnline}
-              isSaved={savedIds.includes(selectedRecipe.id)}
-              verifiedCount={getRecipeVerifiedCount(selectedRecipe)}
-              reduceAnimations={prefs.reduceAnimations}
-              onUpdateCustomPrice={handleUpdateCustomPrice}
-              onUpdateRecipePhoto={handleUpdateRecipePhoto}
-              onToggleSave={handleToggleSave}
-              onConfirmTasty={handleConfirmTasty}
-              onStartCookMode={(recipe, servings) => {
-                setCookModeState({recipe, servings});
-              }}
-              onClose={() => {
+            <ErrorBoundary
+              sectionName="Recipe Detail"
+              onReset={() => {
                 setSelectedRecipeServings(undefined);
                 setSelectedRecipe(null);
               }}
-            />
+            >
+              <RecipeDetailModal
+                recipe={selectedRecipe}
+                labels={labels}
+                languageCode={prefs.languageCode}
+                countryCode={prefs.countryCode}
+                customPrices={prefs.customPrices}
+                initialServings={selectedRecipeServings}
+                equipment={prefs.equipment ?? DEFAULT_EQUIPMENT}
+                onUpdateEquipment={(next) => updatePrefs({equipment: next})}
+                voiceSettings={prefs.voiceSettings ?? DEFAULT_VOICE_SETTINGS}
+                aiEffort={prefs.aiEffort ?? 'fast'}
+                mcpWorkerUrl={prefs.mcpWorkerUrl}
+                isOnline={isOnline}
+                isSaved={savedIds.includes(selectedRecipe.id)}
+                verifiedCount={getRecipeVerifiedCount(selectedRecipe)}
+                reduceAnimations={prefs.reduceAnimations}
+                onUpdateCustomPrice={handleUpdateCustomPrice}
+                onUpdateRecipePhoto={handleUpdateRecipePhoto}
+                onToggleSave={handleToggleSave}
+                onConfirmTasty={handleConfirmTasty}
+                onStartCookMode={(recipe, servings) => {
+                  setCookModeState({recipe, servings});
+                }}
+                onClose={() => {
+                  setSelectedRecipeServings(undefined);
+                  setSelectedRecipe(null);
+                }}
+              />
+            </ErrorBoundary>
           )}
         </AnimatePresence>
 
         {/* Full-Screen Distraction-Free Cook Mode */}
         {cookModeState && (
-          <CookModeOverlay
-            recipe={cookModeState.recipe}
-            servings={cookModeState.servings}
-            labels={labels}
-            languageCode={prefs.languageCode}
-            voiceSettings={prefs.voiceSettings ?? DEFAULT_VOICE_SETTINGS}
-            reduceAnimations={prefs.reduceAnimations}
-            onOpenLiveChef={(r) => openLiveChef(r)}
-            onOpenRescue={() => setRescueModalOpen(true)}
-            onFinishAndVerify={(r) => {
-              handleConfirmTasty(r);
-              setCookModeState(null);
-            }}
-            onClose={() => setCookModeState(null)}
-          />
+          <ErrorBoundary
+            sectionName="Cook Mode & Voice"
+            onReset={() => setCookModeState(null)}
+          >
+            <CookModeOverlay
+              recipe={cookModeState.recipe}
+              servings={cookModeState.servings}
+              labels={labels}
+              languageCode={prefs.languageCode}
+              voiceSettings={prefs.voiceSettings ?? DEFAULT_VOICE_SETTINGS}
+              reduceAnimations={prefs.reduceAnimations}
+              onOpenLiveChef={(r) => openLiveChef(r)}
+              onOpenRescue={() => setRescueModalOpen(true)}
+              onFinishAndVerify={(r) => {
+                handleConfirmTasty(r);
+                setCookModeState(null);
+              }}
+              onClose={() => setCookModeState(null)}
+            />
+          </ErrorBoundary>
         )}
 
         {/* Live Kitchen Camera & Voice Coach Modal */}
         <AnimatePresence>
           {liveChefOpen && (
-            <LiveChefModal
-              languageCode={prefs.languageCode}
-              recipeTitle={liveChefRecipeTitle}
-              voiceSettings={prefs.voiceSettings ?? DEFAULT_VOICE_SETTINGS}
-              aiEffort={prefs.aiEffort ?? 'fast'}
-              reduceAnimations={prefs.reduceAnimations}
-              onClose={() => setLiveChefOpen(false)}
-            />
+            <ErrorBoundary
+              sectionName="Camera Coach"
+              onReset={() => setLiveChefOpen(false)}
+            >
+              <LiveChefModal
+                languageCode={prefs.languageCode}
+                recipeTitle={liveChefRecipeTitle}
+                voiceSettings={prefs.voiceSettings ?? DEFAULT_VOICE_SETTINGS}
+                aiEffort={prefs.aiEffort ?? 'fast'}
+                reduceAnimations={prefs.reduceAnimations}
+                onClose={() => setLiveChefOpen(false)}
+              />
+            </ErrorBoundary>
           )}
         </AnimatePresence>
 
         {/* Cooking Problem Rescue Solver Modal (10 Quick-Tap Chips + AI) */}
         <AnimatePresence>
           {rescueModalOpen && (
-            <RescueSolverModal
-              languageCode={prefs.languageCode}
-              aiEffort={prefs.aiEffort ?? 'fast'}
-              reduceAnimations={prefs.reduceAnimations}
-              onClose={() => setRescueModalOpen(false)}
-            />
+            <ErrorBoundary
+              sectionName="Rescue Solver"
+              onReset={() => setRescueModalOpen(false)}
+            >
+              <RescueSolverModal
+                languageCode={prefs.languageCode}
+                aiEffort={prefs.aiEffort ?? 'fast'}
+                reduceAnimations={prefs.reduceAnimations}
+                onClose={() => setRescueModalOpen(false)}
+              />
+            </ErrorBoundary>
           )}
         </AnimatePresence>
 
         <AnimatePresence>
           {nearbyStoresOpen && (
-            <NearbyStoresSheet
-              isOpen={nearbyStoresOpen}
-              onClose={() => setNearbyStoresOpen(false)}
-            />
+            <ErrorBoundary
+              sectionName="Live Map & Stores"
+              onReset={() => setNearbyStoresOpen(false)}
+            >
+              <NearbyStoresSheet
+                isOpen={nearbyStoresOpen}
+                onClose={() => setNearbyStoresOpen(false)}
+              />
+            </ErrorBoundary>
           )}
         </AnimatePresence>
       </div>

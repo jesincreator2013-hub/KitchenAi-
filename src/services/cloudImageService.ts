@@ -96,6 +96,8 @@ export async function generateRecipeFoodPhoto(input: {
         signal,
       });
       if (!res.ok) return {configured: false, imageBase64: null};
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (!ct.includes('application/json')) return {configured: false, imageBase64: null};
       return (await res.json()) as {
         configured?: boolean;
         imageBase64?: string | null;

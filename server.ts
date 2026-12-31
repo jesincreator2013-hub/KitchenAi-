@@ -5,6 +5,23 @@ import path from 'path';
 import {fileURLToPath} from 'url';
 import {GoogleGenAI} from '@google/genai';
 import {
+  getCourseProgressFromDb,
+  getDatabaseStats,
+  getRecipeByIdFromDb,
+  getSavedRecipesFromDb,
+  initDatabase,
+  readAiCache,
+  readRecipeImageCache,
+  saveRecipeReportToDb,
+  saveRecipeToDb,
+  searchRecipesInDb,
+  setCourseProgressInDb,
+  upsertSavedRecipeInDb,
+  writeAiCache,
+  writeRecipeImageCache,
+} from './server/db.ts';
+import {getWebSearchStatus, runLiveWebSearch} from './server/webSearch.ts';
+import {
   CustomizeRecipeSchema,
   FindSubstitutionSchema,
   GenerateRecipeSchema,
@@ -26,10 +43,27 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
+let lastGeminiFailure: {
+  status: number;
+  message: string;
+  model?: string;
+  timestamp: number;
+} | null = null;
+
+function recordGeminiFailure(status: number, message: string, model?: string): void {
+  lastGeminiFailure = {
+    status,
+    message: String(message || 'Gemini error').slice(0, 140),
+    model,
+    timestamp: Date.now(),
+  };
+}
+
 // Shared Gemini client (server-side only, User-Agent telemetry header required)
 function getAiClient(apiVersion?: string): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
+    recordGeminiFailure(401, 'GEMINI_API_KEY is not configured');
     throw new Error('GEMINI_API_KEY is not configured');
   }
   return new GoogleGenAI({
@@ -129,24 +163,292 @@ function logRouteError(route: string, formatted: FormattedApiError): void {
 const app = express();
 app.use(express.json({limit: '4mb'}));
 
-// Health endpoint
+// Health endpoint — reports built-in SQLite status, web lookup status, and boolean secret flags ONLY
 app.get('/api/health', (_req, res) => {
-  res.json({ok: true, service: 'kitchenai'});
+  const db = getDatabaseStats();
+  const webLookup = getWebSearchStatus();
+  res.json({
+    ok: true,
+    service: 'kitchenai',
+    db: {
+      engine: db.engine,
+      status: db.ready ? 'ready' : 'fallback',
+      recipeCount: db.recipeCount,
+      savedCount: db.savedCount,
+      courseDoneCount: db.courseDoneCount,
+    },
+    webLookup,
+    configured: getConfiguredFlags(),
+    gemini: {
+      configured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      status: lastGeminiFailure
+        ? lastGeminiFailure.status
+        : process.env.GEMINI_API_KEY?.trim()
+          ? 200
+          : 401,
+      message: lastGeminiFailure
+        ? lastGeminiFailure.message
+        : process.env.GEMINI_API_KEY?.trim()
+          ? 'Configured'
+          : 'GEMINI_API_KEY not configured',
+    },
+    verifiedAt: serverVerifiedState?.verifiedAt ?? null,
+    results: serverVerifiedState?.results ?? [],
+    readyCount: serverVerifiedState
+      ? serverVerifiedState.results.filter((r) => r.status === 'OK').length
+      : 0,
+    totalCount: serverVerifiedState?.results.length || ROUTER_STATIC_TOTAL_MODELS,
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Built-In Self-Contained SQLite Database & Free Live Web Search API Routes
+// ---------------------------------------------------------------------------
+app.get('/api/recipes/search', (req, res) => {
+  const q = String(req.query.q || '').trim().slice(0, 120);
+  const continent = String(req.query.continent || '').trim().slice(0, 40);
+  const maxMinutes = req.query.maxMinutes ? Number(req.query.maxMinutes) : undefined;
+  const limit = req.query.limit ? Number(req.query.limit) : 12;
+
+  const db = getDatabaseStats();
+  if (!db.ready) {
+    res.json({engine: 'unavailable', recipes: [], count: 0});
+    return;
+  }
+
+  const recipes = searchRecipesInDb({q, continent, maxMinutes, limit});
+  res.json({engine: 'sqlite', recipes, count: recipes.length});
+});
+
+app.get('/api/recipes/:id', (req, res) => {
+  const id = String(req.params.id || '').trim().slice(0, 140);
+  if (!id) {
+    res.status(400).json({error: 'Missing recipe id'});
+    return;
+  }
+  const recipe = getRecipeByIdFromDb(id);
+  if (!recipe) {
+    res.status(404).json({error: 'Recipe not found'});
+    return;
+  }
+  res.json({engine: 'sqlite', recipe});
+});
+
+app.post('/api/recipes/save', (req, res) => {
+  const body = req.body ?? {};
+  const id = String(body.id || `recipe-${Date.now()}`).trim().slice(0, 140);
+  const title = String(body.title || '').trim().slice(0, 180);
+  const ingredients = Array.isArray(body.ingredients) ? body.ingredients : [];
+  const steps = Array.isArray(body.steps) ? body.steps : [];
+
+  if (!title || ingredients.length === 0 || steps.length === 0) {
+    res.status(400).json({error: 'Recipe requires title, measured ingredients, and steps.'});
+    return;
+  }
+
+  const result = saveRecipeToDb({
+    id,
+    title,
+    continent: String(body.continent || 'Global'),
+    cuisine: String(body.cuisine || 'Fusion'),
+    cookMinutes: Number(body.cookMinutes || 25),
+    servings: Number(body.servings || 2),
+    ingredients,
+    steps,
+    source: String(body.source || 'ai-adapted'),
+    sourceUrl: String(body.sourceUrl || ''),
+  });
+  res.json(result);
+});
+
+app.get('/api/saved', (_req, res) => {
+  res.json({saved: getSavedRecipesFromDb()});
+});
+
+app.post('/api/saved', (req, res) => {
+  const body = req.body ?? {};
+  const recipeId = String(body.recipeId || '').trim().slice(0, 140);
+  const title = String(body.title || '').trim().slice(0, 180);
+  if (!recipeId) {
+    res.status(400).json({error: 'Missing recipeId'});
+    return;
+  }
+  const out = upsertSavedRecipeInDb({
+    recipeId,
+    title: title || recipeId,
+    confirmedTasty: Boolean(body.confirmedTasty),
+    notes: String(body.notes || ''),
+    remove: Boolean(body.remove),
+  });
+  res.json(out);
+});
+
+app.get('/api/course-progress', (_req, res) => {
+  res.json({progress: getCourseProgressFromDb()});
+});
+
+app.post('/api/course-progress', (req, res) => {
+  const day = Number(req.body?.day);
+  const completed = req.body?.completed !== false;
+  if (!Number.isFinite(day) || day < 1 || day > 30) {
+    res.status(400).json({error: 'Day must be between 1 and 30'});
+    return;
+  }
+  res.json(setCourseProgressInDb(day, completed));
+});
+
+app.get('/api/web-search', async (req, res) => {
+  const q = String(req.query.q || '').trim().slice(0, 120);
+  if (!q) {
+    res.json({
+      query: '',
+      cached: false,
+      meals: [],
+      snippets: [],
+      sourcesActive: getWebSearchStatus(),
+    });
+    return;
+  }
+  try {
+    const result = await runLiveWebSearch(q);
+    res.json(result);
+  } catch (err) {
+    console.warn('[web-search]', err instanceof Error ? err.message : 'Search error');
+    res.status(502).json({error: 'Live web search unavailable right now.'});
+  }
+});
+
+// Free Recipe Image Resolver (TheMealDB + Wikimedia Commons, cached in SQLite recipe_images)
+app.get('/api/recipe-image', async (req, res) => {
+  const q = String(req.query.q || '').trim().slice(0, 100);
+  if (!q) {
+    res.json({imageUrl: '', source: 'none', cached: false});
+    return;
+  }
+
+  const cacheKey = q.toLowerCase().replace(/\s+/g, ' ').trim();
+  const cached = readRecipeImageCache(cacheKey);
+  if (cached) {
+    res.json({imageUrl: cached.imageUrl, source: cached.source, cached: true});
+    return;
+  }
+
+  const safeFetchWithTimeout = async (url: string, headers?: Record<string, string>) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      return await fetch(url, {signal: controller.signal, headers});
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  // 1) Try TheMealDB first (real curated dish photos, 100% free, no key)
+  try {
+    const mdbUrl = `https://www.themealdb.com/api/json/v1/1/search.php?s=${encodeURIComponent(q)}`;
+    const mdbRes = await safeFetchWithTimeout(mdbUrl);
+    if (mdbRes.ok) {
+      const mdbData = (await mdbRes.json()) as {meals?: Array<{strMealThumb?: string}> | null};
+      const thumb = mdbData?.meals?.[0]?.strMealThumb?.trim();
+      if (thumb && /^https:\/\//i.test(thumb)) {
+        writeRecipeImageCache(cacheKey, thumb, 'themealdb');
+        res.json({imageUrl: thumb, source: 'themealdb', cached: false});
+        return;
+      }
+    }
+  } catch {
+    // fall through to Wikimedia Commons
+  }
+
+  // 2) Try Wikimedia Commons API (free, no key needed)
+  try {
+    const searchCandidates = [q, `${q} sweet`, `${q} dessert food`];
+    for (const term of searchCandidates) {
+      const wikiUrl = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrlimit=6&gsrsearch=${encodeURIComponent(
+        term
+      )}&prop=imageinfo&iiprop=url|mime|size&iiurlwidth=640&format=json`;
+      const wikiRes = await safeFetchWithTimeout(wikiUrl, {
+        'User-Agent': 'KitchenAI-RecipePhotos/1.0',
+      });
+      if (!wikiRes.ok) continue;
+      const wikiData = (await wikiRes.json()) as {
+        query?: {
+          pages?: Record<
+            string,
+            {
+              title?: string;
+              imageinfo?: Array<{
+                url?: string;
+                thumburl?: string;
+                mime?: string;
+                width?: number;
+                height?: number;
+              }>;
+            }
+          >;
+        };
+      };
+      const pages = Object.values(wikiData?.query?.pages || {});
+      for (const page of pages) {
+        const titleLower = (page.title || '').toLowerCase();
+        if (/(logo|icon|flag|map|coat[_ ]of[_ ]arms|svg|pdf|stamp|diagram|chart|portrait|poster|book|drawing)/.test(titleLower)) {
+          continue;
+        }
+        const info = page.imageinfo?.[0];
+        if (!info) continue;
+        const mime = (info.mime || '').toLowerCase();
+        if (!/^image\/(jpeg|jpg|png|webp)$/.test(mime)) continue;
+        if ((info.width || 0) < 280 || (info.height || 0) < 180) continue;
+        const candidateUrl = (info.thumburl || info.url || '').trim();
+        if (candidateUrl && /^https:\/\//i.test(candidateUrl)) {
+          writeRecipeImageCache(cacheKey, candidateUrl, 'wikimedia');
+          res.json({imageUrl: candidateUrl, source: 'wikimedia', cached: false});
+          return;
+        }
+      }
+    }
+  } catch {
+    // non-fatal, cache empty string so we don't hammer APIs
+  }
+
+  writeRecipeImageCache(cacheKey, '', 'none');
+  res.json({imageUrl: '', source: 'none', cached: false});
+});
+
+// Report a wrong or inaccurate recipe into SQLite recipe_reports
+app.post('/api/recipes/report', (req, res) => {
+  const recipeId = String(req.body?.recipeId || '').trim().slice(0, 120);
+  const title = String(req.body?.title || '').trim().slice(0, 160);
+  const reason = String(req.body?.reason || 'Inaccurate ingredients or steps').trim().slice(0, 500);
+  if (!recipeId || !title) {
+    res.status(400).json({ok: false, error: 'Missing recipeId or title'});
+    return;
+  }
+  const saved = saveRecipeReportToDb({recipeId, title, reason});
+  res.json({ok: saved});
 });
 
 const PROVIDER_TIMEOUT_MS = 25000;
+const AI_CHAIN_MAX_WAIT_MS = 35000;
+const TIMEOUT_USER_MESSAGE = 'This took too long—try again or switch to Fast effort.';
 
 const RECIPE_JSON_SCHEMA = {
   type: 'object',
   properties: {
     title: {type: 'string', description: 'Short clear English dish title'},
     localizedTitle: {type: 'string', description: 'Dish title translated into requested language'},
-    cuisine: {type: 'string', enum: ['Sri Lankan', 'South Asian', 'Italian', 'Fusion']},
+    cuisine: {
+      type: 'string',
+      enum: ['Sri Lankan', 'Indian', 'South Asian', 'Italian', 'Fusion', 'Sweets', 'Cakes & Baking', 'Global'],
+    },
+    category: {type: 'string'},
     difficulty: {type: 'string', enum: ['Easy', 'Medium', 'Chef']},
     prepMinutes: {type: 'integer'},
     cookMinutes: {type: 'integer'},
     baseServings: {type: 'integer'},
     description: {type: 'string'},
+    equipment: {type: 'array', items: {type: 'string'}},
+    chefTips: {type: 'array', items: {type: 'string'}},
     ingredients: {
       type: 'array',
       items: {
@@ -156,6 +458,7 @@ const RECIPE_JSON_SCHEMA = {
           name: {type: 'string'},
           baseQuantity: {type: 'number'},
           unit: {type: 'string'},
+          notes: {type: 'string'},
           spiceScaleMode: {type: 'string', enum: ['linear', 'spice', 'salt', 'fixed']},
           category: {
             type: 'string',
@@ -175,6 +478,8 @@ const RECIPE_JSON_SCHEMA = {
         properties: {
           index: {type: 'integer'},
           instruction: {type: 'string'},
+          heatLevel: {type: 'string', enum: ['Low', 'Medium', 'High']},
+          durationMinutes: {type: 'integer'},
           durationSeconds: {type: 'integer'},
           timerLabel: {type: 'string'},
           tip: {type: 'string'},
@@ -221,15 +526,22 @@ function buildServerRecipePrompt(body: Record<string, unknown>): string {
   const spiceLevel = String(body.spiceLevel || 'Medium');
   const mealGoal = String(body.mealGoal || 'Balanced');
   const inventFusion = Boolean(body.inventFusion);
+  const groundedContext = String(body.groundedContext || '').slice(0, 1800);
 
-  return `Create ONE concise home-cooked recipe as strict valid JSON.
+  return `Create ONE authentic, accurate home-cooked recipe as strict valid JSON.
 Ingredients available: ${ingredients.join(', ') || 'eggs, rice, garlic, onion'}.
 Extra request: ${freeText}.
 Cuisine: ${cuisine}. Fusion twist: ${inventFusion ? 'YES' : 'NO'}. Spice: ${spiceLevel}. Goal: ${mealGoal}.
-Language for localizedTitle/description/ingredients/steps: ${languageName} (keep "title" in clear English).
-Keep 5-8 ingredients and 4-6 short crisp steps so output stays well under 900 tokens.
-Set realistic basePriceUSD per ingredient for 2 servings (0.15-3.0). Do NOT compute totals.
-Include a 74°C / 165°F internal temperature safetyNote whenever meat or poultry is used.`;
+${groundedContext ? `Reference facts from local DB / live web lookup (stay strictly faithful to authentic ratios & method):\n${groundedContext}\n` : ''}AUTHENTICITY & PRECISION RULES:
+- For Sri Lankan or Indian dishes, NEVER Westernize (do NOT add random butter, heavy cream, cheddar, or olive oil unless traditionally authentic to the dish).
+- Calculate ALL quantities in English digits with standard units (g, ml, tbsp, tsp, cup, °C) FIRST so measurements never scramble. Keep JSON keys and units in English.
+- Translate ONLY display text (localizedTitle, description, ingredient notes, step instructions, chefTips) into ${languageName} (keep "title" in clear English).
+- Include realistic baseServings (>= 1), prepMinutes, and cookMinutes (> 0).
+- Use 5-9 ingredients with EXACT numeric baseQuantity and standard unit (exempt "to taste"), plus helpful notes (e.g. dual cup/tbsp equivalent).
+- Write 4-7 logically ordered numbered steps specifying heatLevel ("Low" | "Medium" | "High") and durationMinutes.
+- Include realistic equipment list and at least 1 practical chefTips entry (key mistake to avoid).
+- Set realistic basePriceUSD per ingredient for 2 servings (0.15-3.0). Do NOT compute totals.
+- Include a 74°C / 165°F internal temperature safetyNote whenever meat or poultry is used.`;
 }
 
 function withServerTimeout<T>(promise: Promise<T>, ms = PROVIDER_TIMEOUT_MS): Promise<T> {
@@ -274,24 +586,69 @@ You MUST respond 100% in ${englishName} (${nativeName}) using its natural native
 
 const HELIUM_HEAD_START_MS = 4000;
 
-type RecipeModelId = 'gemini-helium' | 'gemini-3.8-flash' | 'gemini-3.6-flash' | 'gemini-3.5-flash-lite';
+type RecipeModelId =
+  | 'gemini-helium'
+  | 'gemini-4-hydrogen'
+  | 'gemini-3.8-flash'
+  | 'gemini-3.6-flash'
+  | 'gemini-3.5-flash-lite';
 
 function stripJsonFences(raw: string): string {
-  let cleaned = raw.replace(/<think>[\s\S]*?<\/think>/gi, '');
+  let cleaned = raw
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<reasoning>[\s\S]*?<\/reasoning>/gi, '');
   const unclosedThink = cleaned.search(/<think>/i);
   if (unclosedThink !== -1) {
     cleaned = cleaned.slice(0, unclosedThink);
   }
-  return cleaned.replace(/```(?:json)?|```/gi, '').trim();
+  const unclosedReasoning = cleaned.search(/<reasoning>/i);
+  if (unclosedReasoning !== -1) {
+    cleaned = cleaned.slice(0, unclosedReasoning);
+  }
+  return cleaned.replace(/```(?:json)?\s*|```/gi, '').trim();
+}
+
+export function extractAndParseJson<T = Record<string, unknown>>(rawText: unknown): T | null {
+  if (typeof rawText !== 'string' || !rawText.trim()) {
+    if (rawText && typeof rawText === 'object' && !Array.isArray(rawText)) {
+      return rawText as T;
+    }
+    return null;
+  }
+
+  const cleaned = stripJsonFences(rawText);
+  if (!cleaned) return null;
+
+  try {
+    const direct = JSON.parse(cleaned);
+    if (direct && typeof direct === 'object') {
+      return direct as T;
+    }
+  } catch {
+    // continue to substring extraction
+  }
+
+  const firstBrace = cleaned.indexOf('{');
+  const lastBrace = cleaned.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    const candidate = cleaned.slice(firstBrace, lastBrace + 1);
+    try {
+      const parsed = JSON.parse(candidate);
+      if (parsed && typeof parsed === 'object') {
+        return parsed as T;
+      }
+    } catch {
+      // return null below
+    }
+  }
+
+  return null;
 }
 
 function parseJsonObjectSafe<T>(raw: string): T {
-  const cleaned = stripJsonFences(raw);
-  const firstBrace = cleaned.indexOf('{');
-  const lastBrace = cleaned.lastIndexOf('}');
-  const candidate =
-    firstBrace !== -1 && lastBrace > firstBrace ? cleaned.slice(firstBrace, lastBrace + 1) : cleaned;
-  return JSON.parse(candidate) as T;
+  const parsed = extractAndParseJson<T>(raw);
+  if (parsed !== null) return parsed;
+  throw new SyntaxError('Failed to parse valid JSON object from model output');
 }
 
 export type ServerThinkingLevel = 'minimal' | 'low' | 'medium' | 'high';
@@ -328,10 +685,11 @@ function buildRecipeInteractionConfig(
   return {
     model,
     input: buildServerRecipePrompt(body),
-    system_instruction: `${langRule}\n\nYou are KitchenAI. Output ONLY compact valid JSON matching the schema. Zero markdown fences or prose.`,
+    system_instruction: `${langRule}\n\nYou are KitchenAI. Return ONLY a valid raw JSON object matching the requested schema. No markdown fences, no extra text, no thinking tags.`,
     generation_config: {
       thinking_level: thinkingLevel,
       max_output_tokens: resolveMaxRecipeTokens(thinkingLevel),
+      response_mime_type: 'application/json',
     },
     store: false,
     response_format: {
@@ -401,12 +759,13 @@ async function runInteractionWithFastLiteFallback(
 async function runGeminiRecipeModel(
   model: RecipeModelId,
   thinkingLevel: ServerThinkingLevel,
-  body: Record<string, unknown>
+  body: Record<string, unknown>,
+  timeoutMs = PROVIDER_TIMEOUT_MS
 ): Promise<string> {
   const ai = getAiClient();
   const interaction = await withServerTimeout(
     ai.interactions.create(buildRecipeInteractionConfig(model, thinkingLevel, body)),
-    PROVIDER_TIMEOUT_MS
+    timeoutMs
   );
 
   const rawText = (interaction.output_text || '').trim();
@@ -584,6 +943,7 @@ app.post('/api/ai/generate-recipe/helium', async (req, res) => {
     finished = true;
     const underlying = err instanceof AggregateError ? err.errors[err.errors.length - 1] ?? err : err;
     const formatted = extractGenAiError(underlying, 'Gemini recipe generation timed out.');
+    recordGeminiFailure(formatted.status, formatted.message, 'gemini-helium');
     logRouteError('tier1-helium-stream', formatted);
     sendEvent({error: formatted.message, status: formatted.status, retryable: true});
   } finally {
@@ -593,29 +953,183 @@ app.post('/api/ai/generate-recipe/helium', async (req, res) => {
   }
 });
 
-// Tier 2 — Gemini 3 Flash Fallback (gemini-3.5-flash-lite -> gemini-3.8-flash -> gemini-3.6-flash; never gemini-3-pro-preview)
+// Tier 2 — Gemini Strong Model Fallback (strict 25s cap, max 1 switch on timeout/429)
 app.post('/api/ai/generate-recipe/gemini-flash', async (req, res) => {
   const thinkingLevel = resolveServerThinkingLevel(req.body ?? {});
-  const attempts: Array<{model: RecipeModelId; thinking: ServerThinkingLevel}> = [
-    {model: 'gemini-3.5-flash-lite', thinking: thinkingLevel},
-    {model: 'gemini-3.8-flash', thinking: thinkingLevel},
-    {model: 'gemini-3.6-flash', thinking: thinkingLevel},
+  const strongThinking: ServerThinkingLevel = thinkingLevel === 'minimal' ? 'low' : thinkingLevel;
+  const attempts: Array<{model: RecipeModelId; thinking: ServerThinkingLevel; label: string}> = [
+    {model: 'gemini-4-hydrogen', thinking: strongThinking, label: 'Gemini 4 Hydrogen'},
+    {model: 'gemini-3.8-flash', thinking: strongThinking, label: 'Gemini 3 Flash'},
+    {model: 'gemini-3.5-flash-lite', thinking: thinkingLevel, label: 'Gemini 3 Flash Lite'},
+    {model: 'gemini-3.6-flash', thinking: strongThinking, label: 'Gemini 3 Flash'},
   ];
 
-  let lastFormatted: FormattedApiError = {status: 502, message: 'Gemini 3 Flash fallback unavailable.'};
+  const deadline = Date.now() + PROVIDER_TIMEOUT_MS;
+  let switchCount = 0;
+  let sawTimeout = false;
+  let lastFormatted: FormattedApiError = {status: 502, message: 'Gemini recipe fallback unavailable.'};
 
   for (const attempt of attempts) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs < 1500) {
+      sawTimeout = true;
+      break;
+    }
     try {
-      const rawText = await runGeminiRecipeModel(attempt.model, attempt.thinking, req.body ?? {});
-      res.json({rawText, model: attempt.model, engine: 'Gemini 3 Flash'});
-      return;
+      const rawText = await runGeminiRecipeModel(
+        attempt.model,
+        attempt.thinking,
+        req.body ?? {},
+        Math.min(PROVIDER_TIMEOUT_MS, remainingMs)
+      );
+      const parsed = extractAndParseJson<Record<string, unknown>>(rawText);
+      if (parsed && typeof parsed === 'object') {
+        res.json({rawText: JSON.stringify(parsed), model: attempt.model, engine: attempt.label});
+        return;
+      }
+      console.warn(`[gemini-flash] ${attempt.model} returned invalid JSON, trying next model...`);
+      lastFormatted = {status: 502, message: `${attempt.model} returned invalid JSON.`};
+      continue;
     } catch (err) {
       lastFormatted = extractGenAiError(err, `${attempt.model} unavailable.`);
+      recordGeminiFailure(lastFormatted.status, lastFormatted.message, attempt.model);
       logRouteError(`tier2-${attempt.model}`, lastFormatted);
+      if (lastFormatted.status === 504 || lastFormatted.code === 'TIMEOUT') sawTimeout = true;
+      if (lastFormatted.status === 400 || lastFormatted.status === 403) break;
+      if (lastFormatted.status === 429 || lastFormatted.status === 504 || lastFormatted.status >= 500) {
+        switchCount++;
+        if (switchCount > 1) break;
+      }
     }
   }
 
+  if (sawTimeout) {
+    res.status(504).json({error: TIMEOUT_USER_MESSAGE, timedOut: true, retryable: true});
+    return;
+  }
   res.status(lastFormatted.status).json({error: lastFormatted.message, retryable: true});
+});
+
+// Tier 3 — No-Credit-Card OpenAI-Compatible Provider Failover (max 25s cap, 1 switch on timeout/429)
+app.post('/api/ai/generate-recipe/providers', async (req, res) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const langRule = buildServerLanguageRule(body);
+  const promptText = (
+    typeof body.prompt === 'string' && body.prompt.trim()
+      ? body.prompt.trim()
+      : buildServerRecipePrompt(body)
+  ).slice(0, 3400);
+  const systemPrompt = `${langRule}\n\nYou are KitchenAI Chef. Return ONLY a valid raw JSON object. No markdown, no extra text, no thinking tags. Output valid JSON matching the requested recipe schema. Never Westernize Sri Lankan or Indian recipes. Write all quantities in English digits with standard units (g, ml, tbsp, tsp, cup, °C) before translating display text.`;
+
+  const byokKeys: Record<Exclude<RouterProviderId, 'gemini'>, string> = {
+    groq: String(req.headers['x-byok-groq'] || '').trim(),
+    cohere: String(req.headers['x-byok-cohere'] || '').trim(),
+    sambanova: String(req.headers['x-byok-sambanova'] || '').trim(),
+    mistral: String(req.headers['x-byok-mistral'] || '').trim(),
+  };
+
+  const providerOrder: Array<{
+    provider: Exclude<RouterProviderId, 'gemini'>;
+    label: string;
+    models: readonly string[];
+  }> = [
+    {provider: 'groq', label: 'Groq Free Router', models: ROUTER_GROQ_MODELS},
+    {provider: 'cohere', label: 'Cohere Free Router', models: ROUTER_COHERE_MODELS},
+    {provider: 'sambanova', label: 'SambaNova Free Router', models: ROUTER_SAMBANOVA_FALLBACK_MODELS},
+    {provider: 'mistral', label: 'Mistral Free Router', models: ROUTER_MISTRAL_MODELS},
+  ];
+
+  const deadline = Date.now() + PROVIDER_TIMEOUT_MS;
+  let anyConfigured = false;
+  let lastError = 'No free AI provider keys are configured on this server.';
+  let lastStatus = 503;
+  let switchCount = 0;
+  let sawTimeout = false;
+
+  outer: for (const entry of providerOrder) {
+    const apiKey = byokKeys[entry.provider] || getServerProviderKey(entry.provider);
+    if (!apiKey) continue;
+    anyConfigured = true;
+    const models =
+      entry.provider === 'sambanova'
+        ? await resolveSambaNovaModels(apiKey, Boolean(byokKeys.sambanova))
+        : entry.models;
+
+    for (const model of models) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs < 1500) {
+        sawTimeout = true;
+        break outer;
+      }
+
+      const outcome = await callServerOpenAIProvider({
+        url: getOpenAICompatibleUrl(entry.provider),
+        apiKey,
+        model,
+        systemPrompt,
+        userPrompt: promptText,
+        maxTokens: 2048,
+        responseFormat: {type: 'json_object'},
+        timeoutMs: Math.min(PROVIDER_TIMEOUT_MS, remainingMs),
+      });
+
+      if (outcome.ok && outcome.text) {
+        const parsed = extractAndParseJson<Record<string, unknown>>(outcome.text);
+        if (parsed && typeof parsed === 'object') {
+          res.json({
+            rawText: JSON.stringify(parsed),
+            model,
+            provider: entry.provider,
+            engine: entry.label,
+          });
+          return;
+        }
+
+        console.warn(`[router] ${entry.provider}:${model} returned invalid JSON, trying next model in pool...`);
+        lastError = `${entry.provider}:${model} returned invalid JSON.`;
+        lastStatus = 502;
+        // Treat as recoverable model error: automatically try next model without breaking pool
+        continue;
+      }
+
+      if (outcome.status === 'INVALID_KEY') {
+        lastError = `${entry.provider} API key rejected.`;
+        lastStatus = 403;
+        break;
+      }
+      if (outcome.status === 'TIMEOUT') {
+        sawTimeout = true;
+      }
+      if (outcome.status === 'RATE_LIMITED' || outcome.status === 'TIMEOUT') {
+        markModelCooldown(entry.provider, model, outcome.retryAfterSeconds);
+      }
+      lastError = outcome.errorMessage || `${entry.provider}:${model} failed`;
+      lastStatus = outcome.httpStatus || 502;
+
+      // Only abort on timeout or rate limit after failover switch cap to protect latency
+      if (outcome.status === 'RATE_LIMITED' || outcome.status === 'TIMEOUT') {
+        switchCount++;
+        if (switchCount > 1) break outer;
+      }
+    }
+  }
+
+  if (!anyConfigured) {
+    res.json({configured: false});
+    return;
+  }
+  if (sawTimeout) {
+    res.status(504).json({error: TIMEOUT_USER_MESSAGE, timedOut: true, retryable: true});
+    return;
+  }
+
+  const geminiPrefix = lastGeminiFailure
+    ? `Gemini (HTTP ${lastGeminiFailure.status}: ${lastGeminiFailure.message}). `
+    : !process.env.GEMINI_API_KEY?.trim()
+      ? 'Gemini (HTTP 401: GEMINI_API_KEY not configured). '
+      : '';
+  const finalError = `${geminiPrefix}${lastError}`.trim();
+  res.status(lastStatus).json({error: finalError, retryable: true});
 });
 
 // Backwards-compatible unified endpoint (Tier 1 -> Tier 2 fast failover)
@@ -1088,11 +1602,11 @@ app.post('/api/ai/translate-course', async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// 3. 2-Level Free-Tier Failover + Live API Key & Model Health Checker
+// 3. 2-Level No-Credit-Card Free-Tier Failover + Live API Key & Model Health Checker
 //    Strictly 1 API key per provider, rotating across ALL free models per key.
-//    No OpenRouter. Shared secrets stay server-side only (never logged/returned).
+//    Shared secrets stay server-side only (never logged/returned).
 // ---------------------------------------------------------------------------
-type RouterProviderId = 'cerebras' | 'gemini' | 'groq' | 'workers-ai';
+type RouterProviderId = 'gemini' | 'groq' | 'sambanova' | 'cohere' | 'mistral';
 type RouterHealthStatus =
   | 'OK'
   | 'INVALID_KEY'
@@ -1112,7 +1626,6 @@ interface RouterHealthResult {
   message?: string;
 }
 
-const ROUTER_CEREBRAS_MODELS = ['qwen-3.8-27b', 'inkling-2-small', 'gpt-oss-120b'] as const;
 const ROUTER_GEMINI_MODELS = [
   'gemini-helium',
   'gemini-4-hydrogen',
@@ -1125,13 +1638,25 @@ const ROUTER_GROQ_MODELS = [
   'openai/gpt-oss-20b',
   'qwen/qwen3.8-27b',
 ] as const;
-const ROUTER_WORKERS_AI_MODELS = ['@cf/meta/llama-3.1-8b-instruct', '@cf/meta/m2m100-1.2b'] as const;
+const ROUTER_SAMBANOVA_FALLBACK_MODELS = [
+  'Meta-Llama-3.3-70B-Instruct',
+  'Meta-Llama-3.1-8B-Instruct',
+] as const;
+const ROUTER_COHERE_MODELS = [
+  'command-a-03-2025',
+  'command-r-plus',
+] as const;
+const ROUTER_MISTRAL_MODELS = [
+  'mistral-small-latest',
+  'open-mistral-nemo',
+] as const;
 
-const ROUTER_TOTAL_MODELS =
-  ROUTER_CEREBRAS_MODELS.length +
+const ROUTER_STATIC_TOTAL_MODELS =
   ROUTER_GEMINI_MODELS.length +
   ROUTER_GROQ_MODELS.length +
-  ROUTER_WORKERS_AI_MODELS.length;
+  ROUTER_SAMBANOVA_FALLBACK_MODELS.length +
+  ROUTER_COHERE_MODELS.length +
+  ROUTER_MISTRAL_MODELS.length;
 
 const modelCooldownMap = new Map<string, number>();
 const chatIpRateBuckets = new Map<string, number[]>();
@@ -1139,6 +1664,7 @@ const chatPromptCache = new Map<
   string,
   {value: {text: string; providerUsed: string; modelUsed: string; triedCount: number}; expiresAt: number}
 >();
+let cachedSambaNovaModels: {models: string[]; expiresAt: number} | null = null;
 let serverLastVerifyAt = 0;
 let serverVerifiedState: {
   verifiedAt: string;
@@ -1157,13 +1683,60 @@ function constantTimeTokenMatch(a: string, b: string): boolean {
 function getConfiguredFlags() {
   return {
     GEMINI_API_KEY: Boolean(process.env.GEMINI_API_KEY?.trim()),
-    CEREBRAS_API_KEY: Boolean(process.env.CEREBRAS_API_KEY?.trim()),
     GROQ_API_KEY: Boolean(process.env.GROQ_API_KEY?.trim()),
-    AI: Boolean(process.env.CLOUDFLARE_AI_URL?.trim() || process.env.CLOUDFLARE_TRANSLATE_URL?.trim()),
+    SAMBANOVA_API_KEY: Boolean(process.env.SAMBANOVA_API_KEY?.trim()),
+    COHERE_API_KEY: Boolean(process.env.COHERE_API_KEY?.trim()),
+    MISTRAL_API_KEY: Boolean(process.env.MISTRAL_API_KEY?.trim()),
+    TAVILY_API_KEY: Boolean(process.env.TAVILY_API_KEY?.trim()),
+    EXA_API_KEY: Boolean(process.env.EXA_API_KEY?.trim()),
+    SERPER_API_KEY: Boolean(process.env.SERPER_API_KEY?.trim()),
     CLOUDFLARE_AI_URL: Boolean(process.env.CLOUDFLARE_AI_URL?.trim()),
     NVIDIA_NIM_API_KEY: Boolean(process.env.NVIDIA_NIM_API_KEY?.trim()),
     QWEN_CLOUD_URL: Boolean(process.env.QWEN_CLOUD_URL?.trim()),
   };
+}
+
+function getOpenAICompatibleUrl(provider: Exclude<RouterProviderId, 'gemini'>): string {
+  switch (provider) {
+    case 'groq':
+      return 'https://api.groq.com/openai/v1/chat/completions';
+    case 'sambanova':
+      return 'https://api.sambanova.ai/v1/chat/completions';
+    case 'cohere':
+      return 'https://api.cohere.ai/compatibility/v1/chat/completions';
+    case 'mistral':
+      return 'https://api.mistral.ai/v1/chat/completions';
+  }
+}
+
+async function resolveSambaNovaModels(apiKey: string, bypassCache = false): Promise<string[]> {
+  if (!bypassCache && cachedSambaNovaModels && cachedSambaNovaModels.expiresAt > Date.now()) {
+    return cachedSambaNovaModels.models;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch('https://api.sambanova.ai/v1/models', {
+      method: 'GET',
+      headers: {Authorization: `Bearer ${apiKey}`},
+      signal: controller.signal,
+    });
+    if (!res.ok) return [...ROUTER_SAMBANOVA_FALLBACK_MODELS];
+    const data = (await res.json()) as {data?: Array<{id?: string}>};
+    const ids = (data.data ?? [])
+      .map((m) => String(m.id || '').trim())
+      .filter((id) => id.length > 0 && !/embed|whisper|audio|guard|vision/i.test(id))
+      .slice(0, 5);
+    const chosen = ids.length > 0 ? ids : [...ROUTER_SAMBANOVA_FALLBACK_MODELS];
+    if (!bypassCache) {
+      cachedSambaNovaModels = {models: chosen, expiresAt: Date.now() + 30 * 60_000};
+    }
+    return chosen;
+  } catch {
+    return [...ROUTER_SAMBANOVA_FALLBACK_MODELS];
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function parseRetryAfter(headerVal: string | null): number | undefined {
@@ -1209,12 +1782,6 @@ function checkChatIpLimit(req: express.Request): {allowed: boolean; retryAfterSe
   return {allowed: true, retryAfterSeconds: 0};
 }
 
-function getCerebrasTokenBudget(effort: string): number {
-  if (effort === 'deep') return 2048;
-  if (effort === 'balanced') return 1200;
-  return 600;
-}
-
 function getServerProviderOrder(languageCode: string, effort: string): RouterProviderId[] {
   const lang = String(languageCode || 'en').toLowerCase().trim();
   const multilingualOrDeep =
@@ -1222,9 +1789,11 @@ function getServerProviderOrder(languageCode: string, effort: string): RouterPro
     lang.startsWith('ta') ||
     lang.startsWith('si') ||
     (lang !== 'en' && !lang.startsWith('en-'));
+  // Tamil / Sinhala / Multilingual / Deep Chef: Gemini -> Cohere -> Groq -> SambaNova -> Mistral
+  // Fast Chat: Gemini -> Groq -> Mistral -> SambaNova -> Cohere
   return multilingualOrDeep
-    ? ['gemini', 'cerebras', 'groq', 'workers-ai']
-    : ['cerebras', 'gemini', 'groq', 'workers-ai'];
+    ? ['gemini', 'cohere', 'groq', 'sambanova', 'mistral']
+    : ['gemini', 'groq', 'mistral', 'sambanova', 'cohere'];
 }
 
 interface RouterCallOutcome {
@@ -1243,27 +1812,27 @@ async function callServerOpenAIProvider(params: {
   model: string;
   systemPrompt: string;
   userPrompt: string;
-  maxCompletionTokens?: number;
   maxTokens?: number;
   timeoutMs: number;
+  responseFormat?: {type: string} | null;
 }): Promise<RouterCallOutcome> {
   const started = Date.now();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), params.timeoutMs);
   try {
+    const effectiveMaxTokens = Math.max(1600, params.maxTokens ?? 2048);
     const body: Record<string, unknown> = {
       model: params.model,
       messages: [
         ...(params.systemPrompt ? [{role: 'system', content: params.systemPrompt}] : []),
         {role: 'user', content: params.userPrompt},
       ],
+      max_tokens: effectiveMaxTokens,
     };
-    if (typeof params.maxCompletionTokens === 'number') {
-      body.max_completion_tokens = params.maxCompletionTokens;
-    } else if (typeof params.maxTokens === 'number') {
-      body.max_tokens = params.maxTokens;
+    if (params.responseFormat) {
+      body.response_format = params.responseFormat;
     }
-    const res = await fetch(params.url, {
+    let res = await fetch(params.url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -1272,6 +1841,23 @@ async function callServerOpenAIProvider(params: {
       body: JSON.stringify(body),
       signal: controller.signal,
     });
+
+    // If model rejects response_format with HTTP 400, retry once without it
+    if (res.status === 400 && body.response_format) {
+      console.warn(`[router] ${params.model} rejected response_format with HTTP 400, retrying once without it...`);
+      const bodyNoFormat = {...body};
+      delete bodyNoFormat.response_format;
+      res = await fetch(params.url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${params.apiKey}`,
+        },
+        body: JSON.stringify(bodyNoFormat),
+        signal: controller.signal,
+      });
+    }
+
     const latencyMs = Date.now() - started;
 
     if (res.status === 401 || res.status === 403) {
@@ -1287,15 +1873,18 @@ async function callServerOpenAIProvider(params: {
     if (!res.ok) {
       let detail = '';
       try {
-        const errJson = (await res.json()) as {error?: {message?: string} | string};
-        detail = typeof errJson?.error === 'string' ? errJson.error : errJson?.error?.message || '';
+        const errJson = (await res.json()) as {error?: {message?: string} | string; message?: string};
+        detail =
+          typeof errJson?.error === 'string'
+            ? errJson.error
+            : errJson?.error?.message || errJson?.message || '';
       } catch {
         // ignore parse failure
       }
       const msg = detail ? `HTTP ${res.status}: ${detail.slice(0, 100)}` : `HTTP ${res.status}`;
       return {
         ok: false,
-        status: res.status >= 400 && res.status < 500 && /deprecat|not.?found|does not exist/i.test(msg) ? 'MODEL_UNAVAILABLE' : 'ERROR',
+        status: res.status >= 400 && res.status < 500 && /deprecat|not.?found|does not exist|unknown model/i.test(msg) ? 'MODEL_UNAVAILABLE' : 'ERROR',
         httpStatus: res.status,
         errorMessage: msg,
         latencyMs,
@@ -1303,7 +1892,10 @@ async function callServerOpenAIProvider(params: {
     }
     const data = (await res.json()) as {choices?: Array<{message?: {content?: string}; text?: string}>};
     const raw = data.choices?.[0]?.message?.content || data.choices?.[0]?.text || '';
-    const text = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+    const text = raw
+      .replace(/<think>[\s\S]*?<\/think>/gi, '')
+      .replace(/<reasoning>[\s\S]*?<\/reasoning>/gi, '')
+      .trim();
     if (!text) {
       return {ok: false, status: 'ERROR', httpStatus: 200, errorMessage: 'Empty model output', latencyMs};
     }
@@ -1339,7 +1931,6 @@ async function callServerGeminiSingleModel(params: {
     });
     const generationConfig: Record<string, unknown> = {};
     if (params.thinkingLevel) {
-      // minimal is supported on gemini-helium & gemini-3.5-flash-lite; avoid on gemini-4-hydrogen
       if (
         params.thinkingLevel === 'minimal' &&
         params.model !== 'gemini-helium' &&
@@ -1389,55 +1980,54 @@ async function callServerGeminiSingleModel(params: {
   }
 }
 
+function getServerProviderKey(provider: RouterProviderId): string {
+  switch (provider) {
+    case 'gemini':
+      return process.env.GEMINI_API_KEY?.trim() || '';
+    case 'groq':
+      return process.env.GROQ_API_KEY?.trim() || '';
+    case 'sambanova':
+      return process.env.SAMBANOVA_API_KEY?.trim() || '';
+    case 'cohere':
+      return process.env.COHERE_API_KEY?.trim() || '';
+    case 'mistral':
+      return process.env.MISTRAL_API_KEY?.trim() || '';
+  }
+}
+
+function getStaticModelsForProvider(provider: RouterProviderId): readonly string[] {
+  switch (provider) {
+    case 'gemini':
+      return ROUTER_GEMINI_MODELS;
+    case 'groq':
+      return ROUTER_GROQ_MODELS;
+    case 'sambanova':
+      return ROUTER_SAMBANOVA_FALLBACK_MODELS;
+    case 'cohere':
+      return ROUTER_COHERE_MODELS;
+    case 'mistral':
+      return ROUTER_MISTRAL_MODELS;
+  }
+}
+
 async function verifyServerProviderPool(
   provider: RouterProviderId,
   overrideApiKey?: string
 ): Promise<RouterHealthResult[]> {
   const results: RouterHealthResult[] = [];
-  if (provider === 'workers-ai') {
-    const hasAi = Boolean(process.env.CLOUDFLARE_AI_URL?.trim() || process.env.CLOUDFLARE_TRANSLATE_URL?.trim());
-    for (const model of ROUTER_WORKERS_AI_MODELS) {
-      if (!hasAi) {
-        results.push({provider, model, status: 'NOT_CONFIGURED', message: 'Not configured (Workers AI URL/binding unset)'});
-        continue;
-      }
-      const started = Date.now();
-      const text = await callServerCloudflareText('Reply with OK', 5);
-      const latencyMs = Date.now() - started;
-      results.push({
-        provider,
-        model,
-        status: text ? 'OK' : 'ERROR',
-        httpStatus: text ? 200 : 502,
-        latencyMs,
-        message: text ? 'Working' : 'Workers AI proxy returned empty/error',
-      });
-    }
-    return results;
-  }
-
-  const apiKey =
-    overrideApiKey?.trim() ||
-    (provider === 'cerebras'
-      ? process.env.CEREBRAS_API_KEY?.trim()
-      : provider === 'gemini'
-      ? process.env.GEMINI_API_KEY?.trim()
-      : process.env.GROQ_API_KEY?.trim()) ||
-    '';
-
-  const models =
-    provider === 'cerebras'
-      ? ROUTER_CEREBRAS_MODELS
-      : provider === 'gemini'
-      ? ROUTER_GEMINI_MODELS
-      : ROUTER_GROQ_MODELS;
+  const apiKey = overrideApiKey?.trim() || getServerProviderKey(provider);
 
   if (!apiKey) {
-    for (const model of models) {
+    for (const model of getStaticModelsForProvider(provider)) {
       results.push({provider, model, status: 'NOT_CONFIGURED', message: 'Key not configured'});
     }
     return results;
   }
+
+  const models =
+    provider === 'sambanova'
+      ? await resolveSambaNovaModels(apiKey, Boolean(overrideApiKey))
+      : [...getStaticModelsForProvider(provider)];
 
   let keyInvalid = false;
   for (const model of models) {
@@ -1447,27 +2037,7 @@ async function verifyServerProviderPool(
     }
 
     let outcome: RouterCallOutcome;
-    if (provider === 'cerebras') {
-      outcome = await callServerOpenAIProvider({
-        url: 'https://api.cerebras.ai/v1/chat/completions',
-        apiKey,
-        model,
-        systemPrompt: '',
-        userPrompt: 'Reply with OK',
-        maxCompletionTokens: 5,
-        timeoutMs: 8000,
-      });
-    } else if (provider === 'groq') {
-      outcome = await callServerOpenAIProvider({
-        url: 'https://api.groq.com/openai/v1/chat/completions',
-        apiKey,
-        model,
-        systemPrompt: '',
-        userPrompt: 'Reply with OK',
-        maxTokens: 5,
-        timeoutMs: 8000,
-      });
-    } else {
+    if (provider === 'gemini') {
       outcome = await callServerGeminiSingleModel({
         apiKey,
         model,
@@ -1475,6 +2045,16 @@ async function verifyServerProviderPool(
         userPrompt: 'Reply with OK',
         thinkingLevel: 'minimal',
         maxOutputTokens: model === 'gemini-helium' || model === 'gemini-3.5-flash-lite' ? 16 : 64,
+        timeoutMs: 8000,
+      });
+    } else {
+      outcome = await callServerOpenAIProvider({
+        url: getOpenAICompatibleUrl(provider),
+        apiKey,
+        model,
+        systemPrompt: '',
+        userPrompt: 'Reply with OK',
+        maxTokens: 5,
         timeoutMs: 8000,
       });
     }
@@ -1498,21 +2078,43 @@ async function verifyServerProviderPool(
   return results;
 }
 
-// GET /api/health/providers — boolean secret availability ONLY (never returns values)
+// GET /api/health/providers — boolean secret availability + SQLite DB & live web lookup status
 app.get('/api/health/providers', (_req, res) => {
+  const db = getDatabaseStats();
   res.json({
     ok: true,
+    db: {
+      engine: db.engine,
+      status: db.ready ? 'ready' : 'fallback',
+      recipeCount: db.recipeCount,
+      savedCount: db.savedCount,
+      courseDoneCount: db.courseDoneCount,
+    },
+    webLookup: getWebSearchStatus(),
     configured: getConfiguredFlags(),
+    gemini: {
+      configured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      status: lastGeminiFailure
+        ? lastGeminiFailure.status
+        : process.env.GEMINI_API_KEY?.trim()
+          ? 200
+          : 401,
+      message: lastGeminiFailure
+        ? lastGeminiFailure.message
+        : process.env.GEMINI_API_KEY?.trim()
+          ? 'Configured'
+          : 'GEMINI_API_KEY not configured',
+    },
     verifiedAt: serverVerifiedState?.verifiedAt ?? null,
     results: serverVerifiedState?.results ?? [],
     readyCount: serverVerifiedState
       ? serverVerifiedState.results.filter((r) => r.status === 'OK').length
       : 0,
-    totalCount: ROUTER_TOTAL_MODELS,
+    totalCount: serverVerifiedState?.results.length || ROUTER_STATIC_TOTAL_MODELS,
   });
 });
 
-// POST /api/health/verify — live ping across every model in each configured single key (1/min throttle)
+// POST /api/health/verify — live 5-token ping across every model in each configured single key (1/min throttle)
 app.post('/api/health/verify', async (req, res) => {
   const adminToken = process.env.ADMIN_VERIFY_TOKEN?.trim();
   if (adminToken) {
@@ -1533,20 +2135,21 @@ app.post('/api/health/verify', async (req, res) => {
       verifiedAt: serverVerifiedState.verifiedAt,
       results: serverVerifiedState.results,
       readyCount: serverVerifiedState.results.filter((r) => r.status === 'OK').length,
-      totalCount: ROUTER_TOTAL_MODELS,
+      totalCount: serverVerifiedState.results.length,
     });
     return;
   }
 
   serverLastVerifyAt = now;
-  const [cerebrasRes, geminiRes, groqRes, workersRes] = await Promise.all([
-    verifyServerProviderPool('cerebras'),
+  const [geminiRes, groqRes, sambaRes, cohereRes, mistralRes] = await Promise.all([
     verifyServerProviderPool('gemini'),
     verifyServerProviderPool('groq'),
-    verifyServerProviderPool('workers-ai'),
+    verifyServerProviderPool('sambanova'),
+    verifyServerProviderPool('cohere'),
+    verifyServerProviderPool('mistral'),
   ]);
 
-  const allResults = [...cerebrasRes, ...geminiRes, ...groqRes, ...workersRes];
+  const allResults = [...geminiRes, ...groqRes, ...sambaRes, ...cohereRes, ...mistralRes];
   const unavailableModels: Record<string, boolean> = {};
   const invalidProviders: Record<string, boolean> = {};
   for (const r of allResults) {
@@ -1570,7 +2173,7 @@ app.post('/api/health/verify', async (req, res) => {
     verifiedAt: serverVerifiedState.verifiedAt,
     results: allResults,
     readyCount: allResults.filter((r) => r.status === 'OK').length,
-    totalCount: ROUTER_TOTAL_MODELS,
+    totalCount: allResults.length,
   });
 });
 
@@ -1582,9 +2185,9 @@ app.post('/api/ai/test-byok', async (req, res) => {
     return;
   }
 
-  const provider = String(req.body?.provider || '');
+  const provider = String(req.body?.provider || '') as RouterProviderId;
   const apiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
-  if (provider !== 'cerebras' && provider !== 'gemini' && provider !== 'groq') {
+  if (!['gemini', 'groq', 'sambanova', 'cohere', 'mistral'].includes(provider)) {
     res.status(400).json({error: 'Unsupported provider.'});
     return;
   }
@@ -1603,9 +2206,9 @@ app.post('/api/ai/test-byok', async (req, res) => {
   });
 });
 
-// Multi-turn Kitchen Chef Chat with 2-level Free-Tier Failover
-// Fast: Cerebras -> Gemini -> Groq -> Fallback Proxies (Qwen3 / Cloudflare AI / NVIDIA NIM)
-// Tamil / Sinhala / Multilingual / Deep Chef: Gemini -> Cerebras -> Groq -> Fallback Proxies
+// Multi-turn Kitchen Chef Chat with 2-level No-Credit-Card Free-Tier Failover
+// Fast Chat: Gemini -> Groq -> Mistral -> SambaNova -> Cohere
+// Tamil / Sinhala / Multilingual / Deep Chef: Gemini -> Cohere -> Groq -> SambaNova -> Mistral
 app.post('/api/ai/chat', async (req, res) => {
   const rate = checkChatIpLimit(req);
   if (!rate.allowed) {
@@ -1629,12 +2232,17 @@ app.post('/api/ai/chat', async (req, res) => {
   const effort = String(req.body?.aiEffort || 'fast').toLowerCase();
   const thinkingLevel: 'minimal' | 'low' | 'medium' =
     effort === 'deep' ? 'medium' : effort === 'balanced' ? 'low' : 'minimal';
+  const maxTokens = effort === 'deep' ? 1600 : effort === 'balanced' ? 1000 : 600;
   const queryText = transcript || 'Give me one quick weeknight dinner tip.';
 
-  const byokCerebras = String(req.headers['x-byok-cerebras'] || '').trim();
-  const byokGemini = String(req.headers['x-byok-gemini'] || '').trim();
-  const byokGroq = String(req.headers['x-byok-groq'] || '').trim();
-  const hasByok = Boolean(byokCerebras || byokGemini || byokGroq);
+  const byokKeys: Record<RouterProviderId, string> = {
+    gemini: String(req.headers['x-byok-gemini'] || '').trim(),
+    groq: String(req.headers['x-byok-groq'] || '').trim(),
+    sambanova: String(req.headers['x-byok-sambanova'] || '').trim(),
+    cohere: String(req.headers['x-byok-cohere'] || '').trim(),
+    mistral: String(req.headers['x-byok-mistral'] || '').trim(),
+  };
+  const hasByok = Object.values(byokKeys).some(Boolean);
 
   // 10-minute prompt cache (normalized language + effort + query hash)
   const normalizedKey = crypto
@@ -1643,6 +2251,19 @@ app.post('/api/ai/chat', async (req, res) => {
     .digest('hex');
 
   if (!hasByok) {
+    const dbCached = readAiCache(normalizedKey);
+    if (dbCached && dbCached.text) {
+      res.json({
+        reply: dbCached.text,
+        text: dbCached.text,
+        providerUsed: dbCached.provider,
+        modelUsed: dbCached.model,
+        cached: true,
+        triedCount: 0,
+        sources: [],
+      });
+      return;
+    }
     const cached = chatPromptCache.get(normalizedKey);
     if (cached && cached.expiresAt > Date.now()) {
       res.json({
@@ -1661,6 +2282,7 @@ app.post('/api/ai/chat', async (req, res) => {
 
   const writeCache = (text: string, providerUsed: string, modelUsed: string, triedCount: number) => {
     if (hasByok) return;
+    writeAiCache(normalizedKey, text, providerUsed, modelUsed, 600_000);
     if (chatPromptCache.size >= 100) {
       const oldest = chatPromptCache.keys().next().value;
       if (oldest) chatPromptCache.delete(oldest);
@@ -1671,110 +2293,56 @@ app.post('/api/ai/chat', async (req, res) => {
     });
   };
 
+  const chainDeadline = Date.now() + AI_CHAIN_MAX_WAIT_MS;
   const providerOrder = getServerProviderOrder(String(languageCode), effort);
-  const providerKeys: Record<'cerebras' | 'gemini' | 'groq', string> = {
-    cerebras: byokCerebras || process.env.CEREBRAS_API_KEY?.trim() || '',
-    gemini: byokGemini || process.env.GEMINI_API_KEY?.trim() || '',
-    groq: byokGroq || process.env.GROQ_API_KEY?.trim() || '',
-  };
-
   let triedCount = 0;
+  let switchCount = 0;
+  let sawTimeout = false;
   let lastError = 'No AI providers configured.';
 
-  for (const provider of providerOrder) {
-    const usingByok =
-      (provider === 'cerebras' && Boolean(byokCerebras)) ||
-      (provider === 'gemini' && Boolean(byokGemini)) ||
-      (provider === 'groq' && Boolean(byokGroq));
-
+  outerChat: for (const provider of providerOrder) {
+    const usingByok = Boolean(byokKeys[provider]);
     if (!usingByok && serverVerifiedState?.invalidProviders?.[provider]) continue;
 
-    if (provider === 'workers-ai') {
-      const qwenReply = await callServerCloudQwen(
-        [
-          {role: 'system', content: systemPrompt},
-          {role: 'user', content: queryText},
-        ],
-        effort === 'deep' ? 1000 : 600,
-        effort
-      );
-      if (qwenReply) {
-        triedCount++;
-        writeCache(qwenReply.content, 'qwen-cloud', qwenReply.model, triedCount);
-        res.json({
-          reply: qwenReply.content,
-          text: qwenReply.content,
-          providerUsed: 'qwen-cloud',
-          modelUsed: qwenReply.model,
-          cached: false,
-          triedCount,
-          sources: [],
-        });
-        return;
-      }
-
-      const cfReply = await callServerCloudflareText(`${systemPrompt}\n\n${queryText}`, 600);
-      if (cfReply) {
-        triedCount++;
-        writeCache(cfReply, 'workers-ai', 'cloudflare-workers-ai', triedCount);
-        res.json({
-          reply: cfReply,
-          text: cfReply,
-          providerUsed: 'workers-ai',
-          modelUsed: 'cloudflare-workers-ai',
-          cached: false,
-          triedCount,
-          sources: [],
-        });
-        return;
-      }
-      continue;
-    }
-
-    const apiKey = providerKeys[provider];
+    const apiKey = byokKeys[provider] || getServerProviderKey(provider);
     if (!apiKey) continue;
 
     const models =
-      provider === 'cerebras'
-        ? ROUTER_CEREBRAS_MODELS
-        : provider === 'gemini'
-        ? ROUTER_GEMINI_MODELS
-        : ROUTER_GROQ_MODELS;
+      provider === 'sambanova'
+        ? await resolveSambaNovaModels(apiKey, usingByok)
+        : [...getStaticModelsForProvider(provider)];
 
     for (const model of models) {
       if (!usingByok && serverVerifiedState?.unavailableModels?.[`${provider}:${model}`]) continue;
       if (isModelCoolingDown(provider, model)) continue;
 
+      const remainingMs = chainDeadline - Date.now();
+      if (remainingMs < 1500) {
+        sawTimeout = true;
+        break outerChat;
+      }
+      const perCallTimeout = Math.min(PROVIDER_TIMEOUT_MS, remainingMs);
+
       triedCount++;
       let outcome: RouterCallOutcome;
-      if (provider === 'cerebras') {
-        outcome = await callServerOpenAIProvider({
-          url: 'https://api.cerebras.ai/v1/chat/completions',
-          apiKey,
-          model,
-          systemPrompt,
-          userPrompt: queryText,
-          maxCompletionTokens: getCerebrasTokenBudget(effort),
-          timeoutMs: 20_000,
-        });
-      } else if (provider === 'groq') {
-        outcome = await callServerOpenAIProvider({
-          url: 'https://api.groq.com/openai/v1/chat/completions',
-          apiKey,
-          model,
-          systemPrompt,
-          userPrompt: queryText,
-          maxTokens: effort === 'deep' ? 1600 : effort === 'balanced' ? 1000 : 600,
-          timeoutMs: 20_000,
-        });
-      } else {
+      if (provider === 'gemini') {
         outcome = await callServerGeminiSingleModel({
           apiKey,
           model,
           systemPrompt,
           userPrompt: queryText,
           thinkingLevel,
-          timeoutMs: 20_000,
+          timeoutMs: perCallTimeout,
+        });
+      } else {
+        outcome = await callServerOpenAIProvider({
+          url: getOpenAICompatibleUrl(provider),
+          apiKey,
+          model,
+          systemPrompt,
+          userPrompt: queryText,
+          maxTokens,
+          timeoutMs: perCallTimeout,
         });
       }
 
@@ -1794,6 +2362,7 @@ app.post('/api/ai/chat', async (req, res) => {
 
       lastError = `${provider}:${model} (${outcome.errorMessage || outcome.status})`;
       if (outcome.status === 'INVALID_KEY') break;
+      if (outcome.status === 'TIMEOUT') sawTimeout = true;
       if (
         outcome.status === 'RATE_LIMITED' ||
         (outcome.httpStatus && outcome.httpStatus >= 500) ||
@@ -1801,36 +2370,47 @@ app.post('/api/ai/chat', async (req, res) => {
       ) {
         markModelCooldown(provider, model, outcome.retryAfterSeconds);
       }
+
+      if (outcome.status === 'RATE_LIMITED' || outcome.status === 'TIMEOUT' || outcome.status === 'ERROR') {
+        switchCount++;
+        if (switchCount > 1) break outerChat;
+      }
     }
   }
 
-  // Final optional NVIDIA NIM server proxy fallback
-  const nimKey = process.env.NVIDIA_NIM_API_KEY?.trim();
-  if (nimKey) {
-    const nimModel = process.env.NVIDIA_NIM_MODEL?.trim() || 'nvidia/nemotron-3.5-lightning-30b-a3b';
-    triedCount++;
-    const nimOutcome = await callServerOpenAIProvider({
-      url: 'https://integrate.api.nvidia.com/v1/chat/completions',
-      apiKey: nimKey,
-      model: nimModel,
-      systemPrompt,
-      userPrompt: queryText,
-      maxTokens: 700,
-      timeoutMs: 20_000,
-    });
-    if (nimOutcome.ok && nimOutcome.text) {
-      writeCache(nimOutcome.text, 'nvidia-nim', nimModel, triedCount);
+  // Optional final self-hosted proxy fallbacks if time budget still allows
+  if (chainDeadline - Date.now() >= 2500 && switchCount <= 1) {
+    const qwenReply = await callServerCloudQwen(
+      [
+        {role: 'system', content: systemPrompt},
+        {role: 'user', content: queryText},
+      ],
+      effort === 'deep' ? 1000 : 600,
+      effort
+    );
+    if (qwenReply) {
+      triedCount++;
+      writeCache(qwenReply.content, 'qwen-cloud', qwenReply.model, triedCount);
       res.json({
-        reply: nimOutcome.text,
-        text: nimOutcome.text,
-        providerUsed: 'nvidia-nim',
-        modelUsed: nimModel,
+        reply: qwenReply.content,
+        text: qwenReply.content,
+        providerUsed: 'qwen-cloud',
+        modelUsed: qwenReply.model,
         cached: false,
         triedCount,
         sources: [],
       });
       return;
     }
+  }
+
+  if (sawTimeout || chainDeadline - Date.now() <= 0) {
+    res.status(504).json({
+      error: TIMEOUT_USER_MESSAGE,
+      timedOut: true,
+      triedCount,
+    });
+    return;
   }
 
   res.status(triedCount === 0 ? 503 : 502).json({
@@ -2418,10 +2998,14 @@ app.get('/api/cookbooks/fetch', async (req, res) => {
 
 // Mount Vite middleware in dev or static dist in production
 async function startServer() {
+  const dbStatus = initDatabase();
+  if (dbStatus.ready) {
+    console.log(`[kitchenai-db] SQLite ready (${dbStatus.recipeCount} recipes indexed in recipes.db)`);
+  }
   if (!isProduction) {
     const {createServer: createViteServer} = await import('vite');
     const vite = await createViteServer({
-      server: {middlewareMode: true},
+      server: {middlewareMode: true, hmr: false},
       appType: 'spa',
     });
     app.use(vite.middlewares);

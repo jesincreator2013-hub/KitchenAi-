@@ -168,17 +168,25 @@ export function Course30View({
 
   const handleListen = () => {
     if (speakingLineIdx !== null && isPaused && typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.resume();
-      setIsPaused(false);
-      return;
+      try {
+        window.speechSynthesis?.resume();
+        setIsPaused(false);
+        return;
+      } catch {
+        // Fall through to restarting narration
+      }
     }
     readLinesSequentially(allLines, 0);
   };
 
   const handlePause = () => {
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.pause();
-      setIsPaused(true);
+      try {
+        window.speechSynthesis?.pause();
+        setIsPaused(true);
+      } catch {
+        // Ignore unsupported pause
+      }
     }
   };
 

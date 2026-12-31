@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import {AIEffortSelector} from '../components/AIEffortSelector';
 import {EquipmentSelector} from '../components/EquipmentSelector';
+import {ErrorBoundary} from '../components/ErrorBoundary';
 import {ProviderHealthPanel} from '../components/ProviderHealthPanel';
 import {PWAInstallButton} from '../components/PWAInstallButton';
 import {speakText, getCurrentTTSEngine} from '../services/ttsEngine';
@@ -621,14 +622,15 @@ export function SettingsView({
           </div>
 
           <p className="mt-3 text-[11px] leading-relaxed text-[#5C6573]">
-            2-Level Free-Tier Failover (1 key per provider): <strong>Fast</strong> tries{' '}
-            <strong>Cerebras → Gemini → Groq → Workers AI</strong>.{' '}
-            <strong>Tamil / Sinhala / Multilingual / Deep Chef</strong> tries{' '}
-            <strong>Gemini → Cerebras → Groq → Workers AI</strong>. Recipe search checks{' '}
-            <strong>Cloud SQL / Supabase / R2</strong> directly first (0 AI quota used).
+            Self-Contained 3-Step Grounded Pipeline: <strong>Built-in SQLite FTS5 / IndexedDB</strong> →{' '}
+            <strong>Free Live Web Lookup (TheMealDB + Wikipedia + Wikibooks)</strong> →{' '}
+            <strong>No-Card Free-Tier AI Failover</strong> (Fast: <strong>Gemini → Groq → Mistral → SambaNova → Cohere</strong>;{' '}
+            Multilingual/Deep: <strong>Gemini → Cohere → Groq → SambaNova → Mistral</strong>).
           </p>
 
-          <ProviderHealthPanel />
+          <ErrorBoundary sectionName="Connections & Health" compact>
+            <ProviderHealthPanel />
+          </ErrorBoundary>
 
           {/* Crash-Free Memory Guard + Optional Tiny Offline Slot (Disabled) */}
           <div className="mt-4 rounded-xl border border-[#EFE6D5] bg-[#FFF8EE]/70 p-3.5 space-y-2.5">
@@ -891,7 +893,7 @@ export function SettingsView({
             <div key={pack.id} className="rounded-xl border border-[#EFE6D5] bg-[#FFF8EE]/60 p-3">
               <p className="font-bold text-[#1F2937]">{pack.title}</p>
               <p className="mt-0.5 text-[11px] text-[#5C6573]">
-                {pack.source === 'cloudflare-r2' ? 'Cloudflare R2' : 'Hugging Face'} · ~{(pack.estimatedRecipes / 1000).toFixed(0)}K recipes
+                {pack.source === 'open-catalog' ? 'Open Catalog' : 'Hugging Face'} · ~{(pack.estimatedRecipes / 1000).toFixed(0)}K recipes
               </p>
             </div>
           ))}
