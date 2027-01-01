@@ -20,6 +20,7 @@ import {
   type FreeRecipeSearchResult,
 } from './freeRecipeSearch';
 import {safeStorage} from '../utils/safeStorage';
+import {buildAiAuthHeaders} from './aiAuthHeaders';
 import {
   AI_CHAIN_MAX_WAIT_MS,
   AI_PROVIDER_TIMEOUT_MS,
@@ -362,11 +363,12 @@ async function fetchJsonTier(
   const started = Date.now();
   try {
     let httpStatus = 200;
+    const authHeaders = await buildAiAuthHeaders(extraHeaders);
     const data = await withAbortTimeout(
       async (signal) => {
         const res = await fetch(url, {
           method: 'POST',
-          headers: {'Content-Type': 'application/json', ...(extraHeaders || {})},
+          headers: authHeaders,
           body: JSON.stringify(body),
           signal,
         });
@@ -1364,7 +1366,7 @@ export async function runQuickAIDiagnosticTest(): Promise<AIDiagnosticEntry> {
     const data = await withAbortTimeout(async (signal) => {
       const res = await fetch(endpoint, {
         method: 'POST',
-        headers: {'Content-Type': 'application/json', ...getLocalByokHeadersSafe()},
+        headers: await buildAiAuthHeaders(getLocalByokHeadersSafe()),
         body: JSON.stringify({
           messages: [{role: 'user', text: 'Reply OK in two words.'}],
           languageName: 'English',
@@ -1429,7 +1431,7 @@ export async function callClientCloudTextFallback(
       const data = await withAbortTimeout(async (reqSignal) => {
         const res = await fetch(qwenUrl, {
           method: 'POST',
-          headers: {'Content-Type': 'application/json'},
+          headers: await buildAiAuthHeaders(),
           body: JSON.stringify(
             buildCloudQwenPayload(systemInstruction, userPrompt, maxTokens, aiEffort)
           ),
@@ -1476,7 +1478,7 @@ export async function callClientCloudTextFallback(
       const data = await withAbortTimeout(async (reqSignal) => {
         const res = await fetch(cfUrl, {
           method: 'POST',
-          headers: {'Content-Type': 'application/json'},
+          headers: await buildAiAuthHeaders(),
           body: JSON.stringify({
             prompt: `${systemInstruction}\n\n${userPrompt}`,
             max_tokens: maxTokens,
@@ -1536,7 +1538,7 @@ export async function callGeminiHeliumTranslate(
     const data = await withAbortTimeout(async (signal) => {
       const res = await fetch('/api/ai/translate-text', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        headers: await buildAiAuthHeaders(),
         body: JSON.stringify({
           text: clean,
           languageCode: langSpec.code,
@@ -1607,7 +1609,7 @@ export async function translateUILabelsOnDemand(
     const data = await withAbortTimeout(async (signal) => {
       const res = await fetch('/api/ai/translate-ui', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        headers: await buildAiAuthHeaders(),
         body: JSON.stringify({
           languageCode: langSpec.code,
           languageName: langSpec.englishName,
@@ -1757,7 +1759,7 @@ export async function sendChefChat(
       async (reqSignal) => {
         const res = await fetch(endpoint, {
           method: 'POST',
-          headers: {'Content-Type': 'application/json', ...byokHeaders},
+          headers: await buildAiAuthHeaders(byokHeaders),
           body: JSON.stringify({
             messages: cappedMessages,
             languageName: langSpec.englishName,
@@ -1887,7 +1889,7 @@ export async function requestStepTTS(
   return withAbortTimeout(async (signal) => {
     const res = await fetch('/api/ai/tts', {
       method: 'POST',
-      headers: {'Content-Type': 'application/json'},
+      headers: await buildAiAuthHeaders(),
       body: JSON.stringify({text: text.slice(0, 500), languageCode: langSpec.bcp47}),
       signal,
     });
@@ -1922,7 +1924,7 @@ export async function semanticMatchRecipes(
     async (reqSignal) => {
       const res = await fetch('/api/ai/semantic-match', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        headers: await buildAiAuthHeaders(),
         body: JSON.stringify({query: query.slice(0, 160), items: cappedItems}),
         signal: reqSignal,
       });
@@ -1957,7 +1959,7 @@ export async function analyzeKitchenCamera(params: {
     const data = await withAbortTimeout(async (signal) => {
       const res = await fetch('/api/ai/camera-coach', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        headers: await buildAiAuthHeaders(),
         body: JSON.stringify({
           ...params,
           aiEffort: params.aiEffort || 'fast',
@@ -2032,7 +2034,7 @@ export async function solveRescueProblem(params: {
     const data = await withAbortTimeout(async (signal) => {
       const res = await fetch('/api/ai/rescue-solve', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        headers: await buildAiAuthHeaders(),
         body: JSON.stringify({
           ...params,
           aiEffort: params.aiEffort || 'fast',

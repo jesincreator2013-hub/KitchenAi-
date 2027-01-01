@@ -44,6 +44,11 @@ import {
   trimText,
 } from './src/utils/formSecurity.ts';
 import {TURNSTILE_FAILED_MESSAGE, verifyTurnstileToken} from './server/turnstile.ts';
+import {aiRequestGuard, requireAiRole} from './server/aiAuth.ts';
+
+// Authentication + bot protection gate for every AI route below (sign-in required,
+// per-IP rate limit, same-origin tripwire header). Admin-tier routes add a role check.
+const aiGuard = aiRequestGuard();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -906,7 +911,7 @@ async function runGeminiRecipeModel(
 }
 
 // Tier 1 — Gemini Helium (fast primary free tier, minimal/low/medium thinking, optional SSE stream, 30s timeout)
-app.post('/api/ai/generate-recipe/helium', async (req, res) => {
+app.post('/api/ai/generate-recipe/helium', aiGuard, async (req, res) => {
   const thinkingLevel = resolveServerThinkingLevel(req.body ?? {});
   const wantsStream =
     Boolean(req.body?.stream) ||
@@ -1084,7 +1089,7 @@ app.post('/api/ai/generate-recipe/helium', async (req, res) => {
 });
 
 // Tier 2 — Gemini Strong Model Fallback (strict 25s cap, max 1 switch on timeout/429)
-app.post('/api/ai/generate-recipe/gemini-flash', async (req, res) => {
+app.post('/api/ai/generate-recipe/gemini-flash', aiGuard, async (req, res) => {
   const thinkingLevel = resolveServerThinkingLevel(req.body ?? {});
   const strongThinking: ServerThinkingLevel = thinkingLevel === 'minimal' ? 'low' : thinkingLevel;
   const attempts: Array<{model: RecipeModelId; thinking: ServerThinkingLevel; label: string}> = [
@@ -1140,7 +1145,7 @@ app.post('/api/ai/generate-recipe/gemini-flash', async (req, res) => {
 });
 
 // Tier 3 — No-Credit-Card OpenAI-Compatible Provider Failover (max 25s cap, 1 switch on timeout/429)
-app.post('/api/ai/generate-recipe/providers', async (req, res) => {
+app.post('/api/ai/generate-recipe/providers', aiGuard, async (req, res) => {
   const body = (req.body ?? {}) as Record<string, unknown>;
   const langRule = buildServerLanguageRule(body);
   const promptText = (
@@ -1262,7 +1267,7 @@ app.post('/api/ai/generate-recipe/providers', async (req, res) => {
 });
 
 // Backwards-compatible unified endpoint (Tier 1 -> Tier 2 fast failover)
-app.post('/api/ai/generate-recipe', async (req, res) => {
+app.post('/api/ai/generate-recipe', aiGuard, async (req, res) => {
   try {
     const thinkingLevel = resolveServerThinkingLevel(req.body ?? {});
     const ai = getAiClient();
@@ -1412,7 +1417,7 @@ async function callServerCloudflareText(
 }
 
 // Fallback 2 — Cloud Qwen3-0.6B OpenAI-compatible Server Proxy (Ollama / vLLM, /no_think)
-app.post('/api/ai/qwen-cloud', async (req, res) => {
+app.post('/api/ai/qwen-cloud', aiGuard, async (req, res) => {
   const urlRaw = process.env.QWEN_CLOUD_URL?.trim();
   if (!urlRaw) {
     res.json({configured: false, rawText: null});
@@ -1501,7 +1506,7 @@ app.post('/api/ai/qwen-cloud', async (req, res) => {
 });
 
 // Tier 3 — NVIDIA NIM OpenAI-compatible Server Proxy (developer key stays server-side only)
-app.post('/api/ai/nvidia-nim', async (req, res) => {
+app.post('/api/ai/nvidia-nim', aiGuard, async (req, res) => {
   const apiKey = process.env.NVIDIA_NIM_API_KEY?.trim();
   if (!apiKey) {
     res.json({configured: false, rawText: null});
@@ -1562,7 +1567,7 @@ app.post('/api/ai/nvidia-nim', async (req, res) => {
 });
 
 // Fallback 3 — Cloudflare Workers AI Optional Proxy (zero keys exposed to browser)
-app.post('/api/ai/cloudflare', async (req, res) => {
+app.post('/api/ai/cloudflare', aiGuard, async (req, res) => {
   const cfUrlRaw = process.env.CLOUDFLARE_AI_URL?.trim();
   if (!cfUrlRaw) {
     res.json({configured: false, rawText: null});
@@ -1609,7 +1614,7 @@ app.post('/api/ai/cloudflare', async (req, res) => {
 });
 
 // 2. Fast UI Dictionary Translation (Helium + fast Flash Lite failover)
-app.post('/api/ai/translate-ui', async (req, res) => {
+app.post('/api/ai/translate-ui', aiGuard, async (req, res) => {
   try {
     const ai = getAiClient();
     const {languageName, labels} = req.body ?? {};
@@ -1641,7 +1646,7 @@ app.post('/api/ai/translate-ui', async (req, res) => {
 });
 
 // 2b. Optional Cloudflare Workers AI FLUX.1-schnell Image Proxy (zero exposed frontend keys)
-app.post('/api/ai/cloudflare-image', async (req, res) => {
+app.post('/api/ai/cloudflare-image', aiGuard, async (req, res) => {
   const cfImageUrlRaw = process.env.CLOUDFLARE_IMAGE_URL?.trim();
   if (!cfImageUrlRaw) {
     res.json({configured: false, imageBase64: null});
@@ -1699,7 +1704,7 @@ app.post('/api/ai/cloudflare-image', async (req, res) => {
 });
 
 // 2c. 30-Day Cooking Course Lesson Translation into any of 150+ Languages (single server-side key)
-app.post('/api/ai/translate-course', async (req, res) => {
+app.post('/api/ai/translate-course', aiGuard, async (req, res) => {
   try {
     const ai = getAiClient();
     const {languageName, lesson} = req.body ?? {};
@@ -2244,7 +2249,7 @@ app.get('/api/health/providers', (_req, res) => {
 });
 
 // POST /api/health/verify — live 5-token ping across every model in each configured single key (1/min throttle)
-app.post('/api/health/verify', async (req, res) => {
+app.post('/api/health/verify', requireAiRole('admin'), async (req, res) => {
   const adminToken = process.env.ADMIN_VERIFY_TOKEN?.trim();
   if (adminToken) {
     const provided = String(req.headers['x-admin-token'] || '');
@@ -2307,7 +2312,7 @@ app.post('/api/health/verify', async (req, res) => {
 });
 
 // POST /api/ai/test-byok — stateless single-key verification (never logged or stored)
-app.post('/api/ai/test-byok', async (req, res) => {
+app.post('/api/ai/test-byok', requireAiRole('admin'), async (req, res) => {
   const rate = checkChatIpLimit(req);
   if (!rate.allowed) {
     res.status(429).json({error: 'Rate limit exceeded. Try again shortly.', retryAfterSeconds: rate.retryAfterSeconds});
@@ -2338,7 +2343,7 @@ app.post('/api/ai/test-byok', async (req, res) => {
 // Multi-turn Kitchen Chef Chat with 2-level No-Credit-Card Free-Tier Failover
 // Fast Chat: Gemini -> Groq -> Mistral -> SambaNova -> Cohere
 // Tamil / Sinhala / Multilingual / Deep Chef: Gemini -> Cohere -> Groq -> SambaNova -> Mistral
-app.post('/api/ai/chat', async (req, res) => {
+app.post('/api/ai/chat', aiGuard, async (req, res) => {
   const rate = checkChatIpLimit(req);
   if (!rate.allowed) {
     res.status(429).json({error: 'Rate limit exceeded (10 AI calls/minute).', retryAfterSeconds: rate.retryAfterSeconds});
@@ -2549,7 +2554,7 @@ app.post('/api/ai/chat', async (req, res) => {
 });
 
 // 4. Text-to-Speech Step Read-Aloud (gemini-3.8-flash-lite-tts on v1beta, 30s timeout)
-app.post('/api/ai/tts', async (req, res) => {
+app.post('/api/ai/tts', aiGuard, async (req, res) => {
   try {
     const client = audioAi ?? getAiClient('v1beta');
     const {text = '', languageCode = 'en-US'} = req.body ?? {};
@@ -2623,7 +2628,7 @@ function cosineSimilarity(a: number[], b: number[]): number {
   return denom === 0 ? 0 : dot / denom;
 }
 
-app.post('/api/ai/semantic-match', async (req, res) => {
+app.post('/api/ai/semantic-match', aiGuard, async (req, res) => {
   try {
     const ai = getAiClient();
     const {query = '', items = []} = req.body ?? {};
@@ -2665,7 +2670,7 @@ app.post('/api/ai/semantic-match', async (req, res) => {
 });
 
 // 6. Multimodal Live Kitchen Camera Coach (compressed JPEG + question -> Helium with fast Flash Lite failover)
-app.post('/api/ai/camera-coach', async (req, res) => {
+app.post('/api/ai/camera-coach', aiGuard, async (req, res) => {
   const {imageBase64, mimeType = 'image/jpeg', question = '', languageName = 'English', recipeTitle = ''} = req.body ?? {};
   const cleanQuestion = String(question || 'Does this look cooked and what should I do next?').slice(0, 300);
 
@@ -2721,7 +2726,7 @@ app.post('/api/ai/camera-coach', async (req, res) => {
 });
 
 // 7. Instant Cooking Problem Rescue Solver (text + optional camera JPEG -> 60s science-backed JSON fix)
-app.post('/api/ai/rescue-solve', async (req, res) => {
+app.post('/api/ai/rescue-solve', aiGuard, async (req, res) => {
   const {problemText = '', languageName = 'English', imageBase64, mimeType = 'image/jpeg'} = req.body ?? {};
   const cleanProblem = String(problemText || '').trim().slice(0, 350);
   if (!cleanProblem) {
@@ -2797,7 +2802,7 @@ app.post('/api/ai/rescue-solve', async (req, res) => {
 });
 
 // 8. Optional Cloudflare Workers AI Edge Translator (@cf/meta/m2m100-1.2b, zero exposed frontend keys)
-app.post('/api/ai/cloudflare-translate', async (req, res) => {
+app.post('/api/ai/cloudflare-translate', aiGuard, async (req, res) => {
   const cfUrlRaw = process.env.CLOUDFLARE_TRANSLATE_URL?.trim();
   if (!cfUrlRaw) {
     res.json({configured: false, translatedText: null, translation: null});
@@ -2856,7 +2861,7 @@ app.post('/api/ai/cloudflare-translate', async (req, res) => {
 });
 
 // 9. Single-text AI Translation Fallback (Helium -> Flash Lite -> Qwen3 Cloud -> Cloudflare AI)
-app.post('/api/ai/translate-text', async (req, res) => {
+app.post('/api/ai/translate-text', aiGuard, async (req, res) => {
   const text = String(req.body?.text || '').trim().slice(0, 1200);
   const languageName = String(req.body?.languageName || 'English').slice(0, 60);
   if (!text) {
@@ -2905,7 +2910,7 @@ app.post('/api/ai/translate-text', async (req, res) => {
 });
 
 // 10. Post-Recipe Live Customization (Helium -> Flash -> Qwen3 Cloud -> Cloudflare AI -> offline fallback)
-app.post('/api/ai/customize-recipe', async (req, res) => {
+app.post('/api/ai/customize-recipe', aiGuard, async (req, res) => {
   const recipe = req.body?.recipe;
   const instruction = String(req.body?.instruction || '').trim().slice(0, 300);
   const equipment = Array.isArray(req.body?.availableEquipment) ? req.body.availableEquipment : [];
