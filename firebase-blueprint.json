@@ -1,0 +1,304 @@
+{
+  "entities": {
+    "AdminRecord": {
+      "title": "Admin Record",
+      "description": "Trusted server-managed allowlist document granting admin privileges to a specific Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 120,
+          "description": "Authorized admin email address."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin"],
+          "description": "Role value (strictly admin)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp when admin record was created."
+        }
+      },
+      "required": ["email", "role"]
+    },
+    "CatalogItem": {
+      "title": "Catalog Item",
+      "description": "Publicly readable recipe or store item managed exclusively by the authorized admin.",
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120,
+          "description": "Item or recipe display title."
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Short item description."
+        },
+        "category": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Category label (e.g., Recipe, Sweets, Spice Pack)."
+        },
+        "cuisine": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Cuisine label (e.g., Sri Lankan, Indian, Global)."
+        },
+        "priceText": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Optional display price text."
+        },
+        "imageUrl": {
+          "type": "string",
+          "maxLength": 500,
+          "pattern": "^(|/|https?://).*$",
+          "description": "Optional public image URL (relative path or http/https only)."
+        },
+        "whatsappNote": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Optional note used when sharing or ordering via WhatsApp."
+        },
+        "isPublished": {
+          "type": "boolean",
+          "description": "Whether the item is publicly visible in the catalog."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-modified timestamp."
+        },
+        "updatedBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the admin who last updated this item."
+        }
+      },
+      "required": ["title", "description", "category", "cuisine", "priceText", "imageUrl", "whatsappNote", "isPublished", "createdAt", "updatedAt", "updatedBy"]
+    },
+    "OrderRecord": {
+      "title": "Order Record",
+      "description": "Admin-only WhatsApp order record containing customer contact info (strictly restricted to admin reads and writes).",
+      "type": "object",
+      "properties": {
+        "customerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Customer display name."
+        },
+        "customerPhone": {
+          "type": "string",
+          "maxLength": 30,
+          "pattern": "^[0-9+\\-\\s()]*$",
+          "description": "Customer WhatsApp phone number."
+        },
+        "itemSummary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "description": "Ordered items and quantities."
+        },
+        "totalText": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Manual WhatsApp order total."
+        },
+        "channel": {
+          "type": "string",
+          "enum": ["whatsapp"],
+          "description": "Order channel (WhatsApp only — no online payment gateway)."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["new", "confirmed", "preparing", "completed", "cancelled"],
+          "description": "Order fulfillment status."
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Admin notes for the order."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-modified timestamp."
+        },
+        "updatedBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Admin UID who last updated the order."
+        }
+      },
+      "required": ["customerName", "customerPhone", "itemSummary", "totalText", "channel", "status", "notes", "createdAt", "updatedAt", "updatedBy"]
+    },
+    "AdminSettings": {
+      "title": "Admin Settings",
+      "description": "Admin-only store configuration document (never stores passwords or API secrets).",
+      "type": "object",
+      "properties": {
+        "storeName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Store or kitchen name."
+        },
+        "whatsappNumber": {
+          "type": "string",
+          "maxLength": 25,
+          "pattern": "^[0-9+\\-\\s]*$",
+          "description": "WhatsApp business phone number."
+        },
+        "announcement": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Optional store notice or announcement."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-modified timestamp."
+        },
+        "updatedBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Admin UID who saved the settings."
+        }
+      },
+      "required": ["storeName", "whatsappNumber", "announcement", "updatedAt", "updatedBy"]
+    },
+    "AuditLog": {
+      "title": "Audit Log",
+      "description": "Immutable admin-only action log recording catalog, order, inquiry, and settings changes.",
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80,
+          "description": "Action identifier (e.g., create_item, update_order)."
+        },
+        "targetType": {
+          "type": "string",
+          "enum": ["catalogItem", "order", "inquiry", "settings"],
+          "description": "Entity type affected."
+        },
+        "targetId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "ID of affected document."
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 240,
+          "description": "Short human-readable description of the change."
+        },
+        "actorUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Admin UID who performed the action."
+        },
+        "actorEmail": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Admin email recorded at action time."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable server creation timestamp."
+        }
+      },
+      "required": ["action", "targetType", "targetId", "summary", "actorUid", "actorEmail", "createdAt"]
+    },
+    "InquiryRecord": {
+      "title": "Inquiry Record",
+      "description": "Public customer inquiry submission (validated create-only for public; read, update, and delete restricted to admin).",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80,
+          "description": "Sender name."
+        },
+        "contact": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 120,
+          "description": "Sender phone, WhatsApp, or email."
+        },
+        "message": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 1000,
+          "description": "Inquiry text."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["new", "reviewed", "resolved"],
+          "description": "Inquiry workflow status (must be new on public create)."
+        },
+        "adminNotes": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Internal admin notes (forbidden on public create)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable server creation timestamp."
+        }
+      },
+      "required": ["name", "contact", "message", "status", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Server-managed admin UID allowlist. Client writes are forbidden; signed-in users may read only their own doc."
+    },
+    "/catalogItems/{itemId}": {
+      "schema": { "$ref": "#/entities/CatalogItem" },
+      "description": "Public catalog collection (readable by everyone without login; writable only by admin)."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/OrderRecord" },
+      "description": "Admin-only WhatsApp orders containing customer PII."
+    },
+    "/adminSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/AdminSettings" },
+      "description": "Admin-only store settings."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Admin-only immutable audit logs."
+    },
+    "/inquiries/{inquiryId}": {
+      "schema": { "$ref": "#/entities/InquiryRecord" },
+      "description": "Customer inquiries (public limited validated create; admin-only read, update, and delete)."
+    }
+  }
+}

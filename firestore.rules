@@ -1,0 +1,268 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny everything not explicitly matched below
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Global Hardened Helpers
+    // -------------------------------------------------------------------------
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // -------------------------------------------------------------------------
+    // ADMIN AUTHORIZATION
+    //
+    // IMPORTANT: Replace 'ADMIN_UID_HERE' below with your real Firebase Auth UID:
+    //   1. Open Firebase Console -> Build -> Authentication -> Users
+    //   2. Create your admin Email/Password user (do NOT enable public signup)
+    //   3. Copy the "User UID" column value
+    //   4. Replace 'ADMIN_UID_HERE' below with that exact UID and publish rules
+    //
+    // Access is also granted if:
+    //   - Your account email is verified AND matches the configured admin email
+    //   - OR a document exists at /admins/{yourUid} (client writes are blocked)
+    // -------------------------------------------------------------------------
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.uid == 'ADMIN_UID_HERE' ||
+        (
+          request.auth.token.email_verified == true &&
+          request.auth.token.email is string &&
+          request.auth.token.email.lower() == 'jesincreator2013@gmail.com'
+        ) ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isSafeImageUrl(url) {
+      return url is string && url.size() <= 500 && (
+        url == '' ||
+        url.matches('^/[^/].*$') ||
+        url.matches('^https?://.+')
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // Validation Blueprints (called on both create and update)
+    // -------------------------------------------------------------------------
+    function isValidCatalogItem(data) {
+      return data.keys().hasAll([
+          'title', 'description', 'category', 'cuisine', 'priceText',
+          'imageUrl', 'whatsappNote', 'isPublished', 'createdAt', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'title', 'description', 'category', 'cuisine', 'priceText',
+          'imageUrl', 'whatsappNote', 'isPublished', 'createdAt', 'updatedAt', 'updatedBy'
+        ])
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 120
+        && data.description is string && data.description.size() <= 1000
+        && data.category is string && data.category.size() <= 60
+        && data.cuisine is string && data.cuisine.size() <= 60
+        && data.priceText is string && data.priceText.size() <= 40
+        && isSafeImageUrl(data.imageUrl)
+        && data.whatsappNote is string && data.whatsappNote.size() <= 200
+        && data.isPublished is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && data.updatedBy is string && data.updatedBy == request.auth.uid && isValidId(data.updatedBy);
+    }
+
+    function isValidOrder(data) {
+      return data.keys().hasAll([
+          'customerName', 'customerPhone', 'itemSummary', 'totalText',
+          'channel', 'status', 'notes', 'createdAt', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'customerName', 'customerPhone', 'itemSummary', 'totalText',
+          'channel', 'status', 'notes', 'createdAt', 'updatedAt', 'updatedBy'
+        ])
+        && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 120
+        && data.customerPhone is string && data.customerPhone.size() <= 30 && data.customerPhone.matches('^[0-9+\\-\\s()]*$')
+        && data.itemSummary is string && data.itemSummary.size() >= 1 && data.itemSummary.size() <= 500
+        && data.totalText is string && data.totalText.size() <= 40
+        && data.channel is string && data.channel == 'whatsapp'
+        && data.status is string && data.status in ['new', 'confirmed', 'preparing', 'completed', 'cancelled']
+        && data.notes is string && data.notes.size() <= 500
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && data.updatedBy is string && data.updatedBy == request.auth.uid && isValidId(data.updatedBy);
+    }
+
+    function isValidAdminSettings(data) {
+      return data.keys().hasAll([
+          'storeName', 'whatsappNumber', 'announcement', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasOnly([
+          'storeName', 'whatsappNumber', 'announcement', 'updatedAt', 'updatedBy'
+        ])
+        && data.storeName is string && data.storeName.size() >= 1 && data.storeName.size() <= 100
+        && data.whatsappNumber is string && data.whatsappNumber.size() <= 25 && data.whatsappNumber.matches('^[0-9+\\-\\s]*$')
+        && data.announcement is string && data.announcement.size() <= 300
+        && data.updatedAt is timestamp
+        && data.updatedBy is string && data.updatedBy == request.auth.uid && isValidId(data.updatedBy);
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll([
+          'action', 'targetType', 'targetId', 'summary', 'actorUid', 'actorEmail', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'action', 'targetType', 'targetId', 'summary', 'actorUid', 'actorEmail', 'createdAt'
+        ])
+        && data.action is string && data.action.size() >= 2 && data.action.size() <= 80
+        && data.targetType is string && data.targetType in ['catalogItem', 'order', 'inquiry', 'settings']
+        && data.targetId is string && data.targetId.size() <= 128 && data.targetId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.summary is string && data.summary.size() <= 240
+        && data.actorUid is string && data.actorUid == request.auth.uid && isValidId(data.actorUid)
+        && data.actorEmail is string && data.actorEmail.size() <= 120
+        && data.createdAt is timestamp;
+    }
+
+    function isValidInquiryCreate(data) {
+      return data.keys().hasAll(['name', 'contact', 'message', 'status', 'createdAt'])
+        && data.keys().hasOnly(['name', 'contact', 'message', 'status', 'createdAt'])
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 80
+        && data.contact is string && data.contact.size() >= 5 && data.contact.size() <= 120
+        && data.message is string && data.message.size() >= 5 && data.message.size() <= 1000
+        && data.status is string && data.status == 'new'
+        && data.createdAt is timestamp;
+    }
+
+    function isValidInquiryAdmin(data) {
+      return data.keys().hasAll(['name', 'contact', 'message', 'status', 'createdAt'])
+        && data.keys().hasOnly(['name', 'contact', 'message', 'status', 'adminNotes', 'createdAt'])
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 80
+        && data.contact is string && data.contact.size() >= 5 && data.contact.size() <= 120
+        && data.message is string && data.message.size() >= 5 && data.message.size() <= 1000
+        && data.status is string && data.status in ['new', 'reviewed', 'resolved']
+        && (!('adminNotes' in data) || (data.adminNotes is string && data.adminNotes.size() <= 500))
+        && data.createdAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // /admins/{uid} — Trusted server-managed admin allowlist (no client writes)
+    // -------------------------------------------------------------------------
+    match /admins/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // /catalogItems/{itemId} — Public catalog (published read: anyone; write: admin only)
+    // -------------------------------------------------------------------------
+    match /catalogItems/{itemId} {
+      allow get: if isValidId(itemId) && (existing().isPublished == true || isAdmin());
+      allow list: if existing().isPublished == true || isAdmin();
+      allow create: if isAdmin()
+        && isValidId(itemId)
+        && isValidCatalogItem(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(itemId)
+        && isValidCatalogItem(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'description', 'category', 'cuisine', 'priceText',
+          'imageUrl', 'whatsappNote', 'isPublished', 'updatedAt', 'updatedBy'
+        ]);
+      allow delete: if isAdmin() && isValidId(itemId);
+    }
+
+    // -------------------------------------------------------------------------
+    // /orders/{orderId} — Admin-only WhatsApp orders (contains customer PII)
+    // -------------------------------------------------------------------------
+    match /orders/{orderId} {
+      allow get: if isAdmin() && isValidId(orderId);
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && isValidId(orderId)
+        && isValidOrder(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(orderId)
+        && isValidOrder(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'customerName', 'customerPhone', 'itemSummary', 'totalText',
+          'channel', 'status', 'notes', 'updatedAt', 'updatedBy'
+        ]);
+      allow delete: if isAdmin() && isValidId(orderId);
+    }
+
+    // -------------------------------------------------------------------------
+    // /adminSettings/{settingId} — Admin-only store settings
+    // -------------------------------------------------------------------------
+    match /adminSettings/{settingId} {
+      allow get: if isAdmin() && isValidId(settingId);
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && isValidId(settingId)
+        && isValidAdminSettings(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(settingId)
+        && isValidAdminSettings(incoming())
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'storeName', 'whatsappNumber', 'announcement', 'updatedAt', 'updatedBy'
+        ]);
+      allow delete: if isAdmin() && isValidId(settingId);
+    }
+
+    // -------------------------------------------------------------------------
+    // /auditLogs/{logId} — Admin-only immutable audit log
+    // -------------------------------------------------------------------------
+    match /auditLogs/{logId} {
+      allow get: if isAdmin() && isValidId(logId);
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && isValidId(logId)
+        && isValidAuditLog(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(logId);
+    }
+
+    // -------------------------------------------------------------------------
+    // /inquiries/{inquiryId} — Public validated create only; admin-only management
+    // -------------------------------------------------------------------------
+    match /inquiries/{inquiryId} {
+      allow get: if isAdmin() && isValidId(inquiryId);
+      allow list: if isAdmin();
+      allow create: if isValidId(inquiryId)
+        && isValidInquiryCreate(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(inquiryId)
+        && isValidInquiryAdmin(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'adminNotes'
+        ]);
+      allow delete: if isAdmin() && isValidId(inquiryId);
+    }
+  }
+}

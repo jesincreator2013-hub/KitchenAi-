@@ -1,0 +1,293 @@
+import { useState, type FormEvent } from 'react';
+import {
+  ArrowLeft,
+  Check,
+  Copy,
+  Eye,
+  EyeOff,
+  Loader2,
+  Lock,
+  LogOut,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+} from 'lucide-react';
+import { useAdminAuth } from '../context/AdminAuthContext';
+import { getFirebaseProjectInfo } from '../services/firebase';
+
+interface AdminLoginPageProps {
+  onBackToApp: () => void;
+}
+
+export function AdminLoginPage({ onBackToApp }: AdminLoginPageProps) {
+  const {
+    authReady,
+    user,
+    checkingAdmin,
+    isAuthorizedAdmin,
+    adminAuthReason,
+    authError,
+    clearAuthError,
+    signInAdmin,
+    signOutAdmin,
+    recheckAdminStatus,
+  } = useAdminAuth();
+
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [copiedUid, setCopiedUid] = useState(false);
+  const [rechecking, setRechecking] = useState(false);
+
+  const projectInfo = getFirebaseProjectInfo();
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      await signInAdmin(email, password);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleCopyUid = async () => {
+    if (!user?.uid) return;
+    try {
+      await navigator.clipboard.writeText(user.uid);
+      setCopiedUid(true);
+      window.setTimeout(() => setCopiedUid(false), 2200);
+    } catch {
+      // Clipboard unavailable
+    }
+  };
+
+  const handleRecheck = async () => {
+    if (rechecking) return;
+    setRechecking(true);
+    try {
+      await recheckAdminStatus();
+    } finally {
+      setRechecking(false);
+    }
+  };
+
+  if (!authReady || checkingAdmin) {
+    return (
+      <div className="min-h-screen bg-[#FFF8EE] px-4 py-12 flex items-center justify-center">
+        <div className="w-full max-w-md rounded-3xl border border-[#EFE6D5] bg-white p-8 text-center shadow-xs">
+          <Loader2 className="mx-auto h-7 w-7 animate-spin text-[#1B7A43]" aria-hidden="true" />
+          <p className="mt-3 text-sm font-semibold text-[#1F2937]">
+            Checking administrator session...
+          </p>
+          <p className="mt-1 text-xs text-[#5C6573]">
+            Customers never need to sign in to browse recipes or order via WhatsApp.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  // Signed in, but NOT the authorized admin -> clear "Access denied" state
+  if (user && !isAuthorizedAdmin) {
+    return (
+      <div className="min-h-screen bg-[#FFF8EE] px-4 py-10 flex items-center justify-center">
+        <div className="w-full max-w-lg rounded-3xl border border-[#FECACA] bg-white p-6 sm:p-8 shadow-xs space-y-5">
+          <div className="flex items-start gap-3">
+            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-[#FEF2F2] text-[#DC2626] border border-[#FECACA]">
+              <ShieldAlert className="h-6 w-6" aria-hidden="true" />
+            </div>
+            <div>
+              <h1 className="font-display text-xl font-bold text-[#1F2937]">Access denied</h1>
+              <p className="mt-1 text-sm text-[#4B5563]">
+                {adminAuthReason || 'This account is not authorized to access the admin area.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-[#EFE6D5] bg-[#FFF8EE]/70 p-4 space-y-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-[#5C6573]">Signed in as</span>
+              <span className="font-mono font-semibold text-[#1F2937] break-all">
+                {user.email || 'Unknown'}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-[#5C6573]">Email verified</span>
+              <span className={`font-bold ${user.emailVerified ? 'text-[#15803D]' : 'text-[#B45309]'}`}>
+                {user.emailVerified ? 'Yes' : 'No'}
+              </span>
+            </div>
+            <div className="pt-2 border-t border-[#EFE6D5] space-y-1.5">
+              <span className="block font-semibold text-[#5C6573]">Your Firebase User UID</span>
+              <div className="flex items-center gap-2">
+                <code className="flex-1 truncate rounded-lg border border-[#EFE6D5] bg-white px-2.5 py-1.5 text-[11px] text-[#1F2937]">
+                  {user.uid}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyUid()}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#EFE6D5] bg-white px-2.5 py-1.5 text-[11px] font-bold text-[#1B7A43] hover:border-[#1B7A43] min-h-[34px]"
+                >
+                  {copiedUid ? <Check className="h-3.5 w-3.5" aria-hidden="true" /> : <Copy className="h-3.5 w-3.5" aria-hidden="true" />}
+                  <span>{copiedUid ? 'Copied' : 'Copy UID'}</span>
+                </button>
+              </div>
+              <p className="text-[11px] text-[#5C6573]">
+                To grant this account admin access, paste this UID in place of{' '}
+                <code className="font-mono font-bold text-[#1F2937]">ADMIN_UID_HERE</code> inside{' '}
+                <code className="font-mono">firestore.rules</code> (Firebase Project:{' '}
+                <span className="font-semibold">{projectInfo.projectId}</span>) and publish.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              disabled={rechecking}
+              onClick={() => void handleRecheck()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#1B7A43] px-4 py-2.5 text-xs font-bold text-white hover:bg-[#156336] disabled:opacity-60 min-h-[42px]"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${rechecking ? 'animate-spin' : ''}`} aria-hidden="true" />
+              <span>Re-check Access</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void signOutAdmin()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[#FEE2E2] bg-[#FEF2F2] px-4 py-2.5 text-xs font-bold text-[#DC2626] hover:bg-[#FEE2E2]/60 min-h-[42px]"
+            >
+              <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Sign Out</span>
+            </button>
+            <button
+              type="button"
+              onClick={onBackToApp}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[#EFE6D5] bg-white px-4 py-2.5 text-xs font-bold text-[#1F2937] hover:border-[#1B7A43] min-h-[42px] ms-auto"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Back to KitchenAI</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-[#FFF8EE] px-4 py-10 flex items-center justify-center">
+      <div className="w-full max-w-md space-y-4">
+        <button
+          type="button"
+          onClick={onBackToApp}
+          className="inline-flex items-center gap-1.5 rounded-xl border border-[#EFE6D5] bg-white px-3.5 py-2 text-xs font-bold text-[#1F2937] hover:border-[#1B7A43] min-h-[38px]"
+        >
+          <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>Back to KitchenAI</span>
+        </button>
+
+        <div className="rounded-3xl border border-[#EFE6D5] bg-white p-6 sm:p-8 shadow-xs space-y-5">
+          <div className="flex items-center gap-3">
+            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-[#1B7A43]/10 text-[#1B7A43]">
+              <ShieldCheck className="h-6 w-6" aria-hidden="true" />
+            </div>
+            <div>
+              <h1 className="font-display text-xl font-bold text-[#1F2937]">Admin Login</h1>
+              <p className="text-xs text-[#5C6573]">
+                Authorized store administrator access only.
+              </p>
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-[#EFE6D5] bg-[#FFF8EE]/70 px-3.5 py-2.5 text-xs text-[#4B5563]">
+            Customers do <strong>not</strong> need to sign in to view recipes or order on WhatsApp.
+          </div>
+
+          <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4" noValidate>
+            <div>
+              <label htmlFor="admin-email" className="block text-xs font-bold text-[#1F2937] mb-1.5">
+                Admin Email
+              </label>
+              <input
+                id="admin-email"
+                type="email"
+                autoComplete="email"
+                required
+                value={email}
+                onChange={(e) => {
+                  setEmail(e.target.value);
+                  if (authError) clearAuthError();
+                }}
+                placeholder="admin@yourdomain.com"
+                className="w-full rounded-xl border border-[#EFE6D5] bg-[#FFF8EE]/60 px-3.5 py-2.5 text-sm text-[#1F2937] focus:border-[#1B7A43] focus:outline-none focus:ring-2 focus:ring-[#1B7A43]/20 min-h-[44px]"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="admin-password" className="block text-xs font-bold text-[#1F2937] mb-1.5">
+                Password
+              </label>
+              <div className="relative">
+                <input
+                  id="admin-password"
+                  type={showPassword ? 'text' : 'password'}
+                  autoComplete="current-password"
+                  required
+                  value={password}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    if (authError) clearAuthError();
+                  }}
+                  placeholder="Enter admin password"
+                  className="w-full rounded-xl border border-[#EFE6D5] bg-[#FFF8EE]/60 ps-3.5 pe-10 py-2.5 text-sm text-[#1F2937] focus:border-[#1B7A43] focus:outline-none focus:ring-2 focus:ring-[#1B7A43]/20 min-h-[44px]"
+                />
+                <button
+                  type="button"
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  className="absolute end-2.5 top-1/2 -translate-y-1/2 p-1 text-[#5C6573] hover:text-[#1F2937]"
+                >
+                  {showPassword ? <EyeOff className="h-4 w-4" aria-hidden="true" /> : <Eye className="h-4 w-4" aria-hidden="true" />}
+                </button>
+              </div>
+            </div>
+
+            {authError && (
+              <div
+                role="alert"
+                className="rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-3.5 py-2.5 text-xs font-semibold text-[#B91C1C]"
+              >
+                {authError}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={submitting}
+              className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#1B7A43] px-4 py-3 text-sm font-bold text-white transition hover:bg-[#156336] disabled:opacity-60 min-h-[46px]"
+            >
+              {submitting ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  <span>Signing in...</span>
+                </>
+              ) : (
+                <>
+                  <Lock className="h-4 w-4" aria-hidden="true" />
+                  <span>Sign In as Admin</span>
+                </>
+              )}
+            </button>
+          </form>
+
+          <p className="text-[11px] leading-relaxed text-[#5C6573] border-t border-[#EFE6D5] pt-3">
+            Admin accounts are created manually inside Firebase Console (never auto-created here).
+            Access is enforced server-side by <code className="font-mono">firestore.rules</code>.
+          </p>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,4 +1,4 @@
-import {useEffect, useMemo, useRef, useState} from 'react';
+import {Suspense, lazy, useEffect, useMemo, useRef, useState} from 'react';
 import {AnimatePresence, MotionConfig, motion} from 'framer-motion';
 import {
   Bookmark,
@@ -43,6 +43,23 @@ import {LiveChefModal} from './features/LiveChefModal';
 import {RecipeDetailModal} from './features/RecipeDetailModal';
 import {RescueSolverModal} from './features/RescueSolverModal';
 import {SavedView} from './features/SavedView';
+import {isAdminRoutePath} from './config/adminConfig';
+
+const LazyAdminPortal = lazy(async () => {
+  const [{AdminAuthProvider}, {AdminPanel}] = await Promise.all([
+    import('./context/AdminAuthContext'),
+    import('./features/AdminPanel'),
+  ]);
+  return {
+    default: function AdminPortalRoute({onBackToApp}: {onBackToApp: () => void}) {
+      return (
+        <AdminAuthProvider>
+          <AdminPanel onBackToApp={onBackToApp} />
+        </AdminAuthProvider>
+      );
+    },
+  };
+});
 import {SettingsView} from './features/SettingsView';
 import {NearbyStoresSheet} from './components/NearbyStoresSheet';
 import {useOnlineStatus} from './hooks/useOnlineStatus';
@@ -179,6 +196,46 @@ export default function App() {
   }, []);
 
   const [activeTab, setActiveTab] = useState<AppTab>('discover');
+  const [showAdminRoute, setShowAdminRoute] = useState<boolean>(() =>
+    typeof window !== 'undefined'
+      ? isAdminRoutePath(window.location.pathname, window.location.hash)
+      : false
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const syncRoute = () => {
+      setShowAdminRoute(isAdminRoutePath(window.location.pathname, window.location.hash));
+    };
+    window.addEventListener('popstate', syncRoute);
+    window.addEventListener('hashchange', syncRoute);
+    return () => {
+      window.removeEventListener('popstate', syncRoute);
+      window.removeEventListener('hashchange', syncRoute);
+    };
+  }, []);
+
+  const openAdminRoute = () => {
+    if (typeof window !== 'undefined') {
+      try {
+        window.history.pushState({}, '', '/admin');
+      } catch {
+        window.location.hash = '#/admin';
+      }
+    }
+    setShowAdminRoute(true);
+  };
+
+  const exitAdminRoute = () => {
+    if (typeof window !== 'undefined') {
+      try {
+        window.history.pushState({}, '', '/');
+      } catch {
+        window.location.hash = '';
+      }
+    }
+    setShowAdminRoute(false);
+  };
   const [cuisineFilter, setCuisineFilter] = useState<CuisineType | 'All' | 'Sweets & Desserts'>('All');
   const [sweetsSubFilter, setSweetsSubFilter] = useState<'all' | 'Sri Lankan' | 'Indian'>('all');
   const [continentFilter, setContinentFilter] = useState<ContinentType | 'All'>('All');
@@ -786,6 +843,29 @@ export default function App() {
 
   const getRecipeVerifiedCount = (recipe: Recipe) =>
     recipe.confirmedCount + (verifiedMap[recipe.id]?.count ?? 0);
+
+  if (showAdminRoute) {
+    return (
+      <MotionConfig reducedMotion={prefs.reduceAnimations ? 'always' : 'user'}>
+        <ErrorBoundary sectionName="Admin Portal" onReset={exitAdminRoute}>
+          <Suspense
+            fallback={
+              <div className="min-h-screen bg-[#FFF8EE] px-4 py-12 flex items-center justify-center">
+                <div className="w-full max-w-md rounded-3xl border border-[#EFE6D5] bg-white p-8 text-center shadow-xs">
+                  <p className="text-sm font-semibold text-[#1F2937]">Loading Admin Portal...</p>
+                  <p className="mt-1 text-xs text-[#5C6573]">
+                    Customers never need to sign in to browse recipes or order via WhatsApp.
+                  </p>
+                </div>
+              </div>
+            }
+          >
+            <LazyAdminPortal onBackToApp={exitAdminRoute} />
+          </Suspense>
+        </ErrorBoundary>
+      </MotionConfig>
+    );
+  }
 
   return (
     <MotionConfig reducedMotion={prefs.reduceAnimations ? 'always' : 'user'}>
@@ -1402,6 +1482,7 @@ export default function App() {
                 onUpdatePrefs={updatePrefs}
                 onOpenLanguageModal={() => setLanguageModalOpen(true)}
                 onResetStorage={handleResetStorage}
+                onOpenAdminPortal={openAdminRoute}
               />
             </ErrorBoundary>
           )}

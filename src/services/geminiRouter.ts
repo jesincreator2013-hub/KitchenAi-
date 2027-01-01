@@ -63,7 +63,14 @@ export function getAiProxyBaseUrl(): string {
   try {
     const env = (import.meta as { env?: Record<string, string | undefined> }).env;
     const raw = env?.VITE_AI_PROXY_URL?.trim() || '';
-    return raw ? raw.replace(/\/+$/, '') : '';
+    if (!raw || raw.includes('...') || raw.includes('[') || raw.includes(']')) {
+      return '';
+    }
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '';
+    }
+    return raw.replace(/\/+$/, '');
   } catch {
     return '';
   }

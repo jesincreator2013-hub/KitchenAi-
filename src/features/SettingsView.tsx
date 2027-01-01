@@ -71,6 +71,7 @@ interface SettingsViewProps {
   onUpdatePrefs: (patch: Partial<UserPreferences>) => void;
   onOpenLanguageModal: () => void;
   onResetStorage: () => void;
+  onOpenAdminPortal?: () => void;
 }
 
 const SPICE_LEVELS: SpiceLevel[] = ['Mild', 'Medium', 'Sri Lankan Spicy'];
@@ -88,6 +89,7 @@ export function SettingsView({
   onUpdatePrefs,
   onOpenLanguageModal,
   onResetStorage,
+  onOpenAdminPortal,
 }: SettingsViewProps) {
   const currentLang = getLanguageEntry(prefs.languageCode);
   const customPriceCount = Object.keys(prefs.customPrices).length;
@@ -911,6 +913,31 @@ export function SettingsView({
           </div>
         </div>
       </section>
+
+      {/* Admin Portal Access (Firebase Auth + Firestore Rules) */}
+      {onOpenAdminPortal && (
+        <section className="rounded-3xl bg-white p-5 sm:p-6 border border-[#EFE6D5] flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-[#1B7A43]/10 text-[#1B7A43]">
+              <ShieldCheck className="h-5 w-5" aria-hidden="true" />
+            </div>
+            <div>
+              <h3 className="text-base font-bold text-[#1F2937]">Admin Portal</h3>
+              <p className="text-xs text-[#5C6573]">
+                Store owner login only (manage catalog items, WhatsApp orders, inquiries, and settings). Customers never need login.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenAdminPortal}
+            className="inline-flex items-center gap-2 rounded-xl border border-[#1B7A43] bg-[#1B7A43]/10 px-4 py-2.5 text-xs font-bold text-[#1B7A43] hover:bg-[#1B7A43] hover:text-white transition min-h-[44px]"
+          >
+            <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+            <span>Open Admin Login</span>
+          </button>
+        </section>
+      )}
     </div>
   );
 }
