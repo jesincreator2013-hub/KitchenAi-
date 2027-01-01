@@ -18,9 +18,12 @@ import {
   Settings,
   ShoppingBag,
   Sparkles,
+  User as UserIcon,
   WifiOff,
   X,
 } from 'lucide-react';
+import {ROLE_LABELS} from './config/rbac';
+import {AuthProvider, useAuth} from './context/AuthContext';
 import {ConfettiBurst} from './components/ConfettiBurst';
 import {RisingCakeOvenScene, SizzlingPanScene} from './components/CookingAnimations';
 import {ErrorBoundary} from './components/ErrorBoundary';
@@ -107,6 +110,10 @@ const LazyLanguageModal = lazy(async () => {
   const {LanguageModal} = await import('./components/LanguageModal');
   return {default: LanguageModal};
 });
+const LazyAuthModal = lazy(async () => {
+  const {AuthModal} = await import('./features/AuthModal');
+  return {default: AuthModal};
+});
 import {
   addCustomShoppingItem,
   addRecipeIngredientsToList,
@@ -184,6 +191,7 @@ const KNOWN_PUBLIC_PATHS = new Set([
   '/saved',
   '/store',
   '/settings',
+  '/auth',
 ]);
 
 function isUnknownAppRoute(pathname: string, hash: string): boolean {
@@ -291,8 +299,16 @@ function loadJSON<T>(key: string, fallback: T): T {
   return safeStorage.get<T>(key, fallback);
 }
 
-export default function App() {
+function KitchenAIApp() {
   const isOnline = useOnlineStatus();
+  const {
+    user,
+    userProfile,
+    userPrivate,
+    role,
+    hasPermission,
+    syncSavedRecipeIds,
+  } = useAuth();
   const [dbFallbackActive, setDbFallbackActive] = useState(false);
 
   useEffect(() => {
@@ -302,6 +318,11 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<AppTab>(() =>
     typeof window !== 'undefined' ? getTabFromPath(window.location.pathname) ?? 'discover' : 'discover'
   );
+  const [authModalOpen, setAuthModalOpen] = useState<boolean>(() =>
+    typeof window !== 'undefined' &&
+    window.location.pathname.replace(/\/+$/, '').toLowerCase() === '/auth'
+  );
+  const [authModalMode, setAuthModalMode] = useState<'signin' | 'signup'>('signin');
   const [showAdminRoute, setShowAdminRoute] = useState<boolean>(() =>
     typeof window !== 'undefined'
       ? isAdminRoutePath(window.location.pathname, window.location.hash)
@@ -314,6 +335,7 @@ export default function App() {
   );
   const [storeAnnouncement, setStoreAnnouncement] = useState<{storeName: string; announcement: string} | null>(null);
   const [announcementDismissed, setAnnouncementDismissed] = useState(false);
+  const mergedCloudUidRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -328,6 +350,9 @@ export default function App() {
         setNotFoundPath(null);
         const mapped = getTabFromPath(p);
         if (mapped) setActiveTab(mapped);
+        if (p.replace(/\/+$/, '').toLowerCase() === '/auth') {
+          setAuthModalOpen(true);
+        }
       }
     };
     window.addEventListener('popstate', syncRoute);
@@ -523,6 +548,28 @@ export default function App() {
     safeStorage.set(STORAGE_KEYS.saved, savedIds);
   }, [savedIds]);
 
+  // Merge and sync bookmarks for signed-in Member/Staff accounts
+  useEffect(() => {
+    if (!user) {
+      mergedCloudUidRef.current = null;
+      return;
+    }
+    if (!hasPermission('sync:account_workspace') || !userPrivate) return;
+    if (mergedCloudUidRef.current !== user.uid) {
+      mergedCloudUidRef.current = user.uid;
+      const cloudIds = userPrivate.savedRecipeIds;
+      if (cloudIds.length > 0) {
+        setSavedIds((prev) => Array.from(new Set([...prev, ...cloudIds])));
+      }
+    }
+  }, [user, userPrivate, hasPermission]);
+
+  useEffect(() => {
+    if (!user || !hasPermission('sync:account_workspace') || !isOnline) return;
+    if (mergedCloudUidRef.current !== user.uid) return;
+    void syncSavedRecipeIds(savedIds);
+  }, [savedIds, user, isOnline, hasPermission, syncSavedRecipeIds]);
+
   useEffect(() => {
     safeStorage.set(STORAGE_KEYS.verified, verifiedMap);
   }, [verifiedMap]);
@@ -556,7 +603,7 @@ export default function App() {
   // Live debounced TheMealDB dish lookup (400ms) with clean AbortController cancellation
   useEffect(() => {
     const q = searchQuery.trim();
-    if (q.length < 3 || !isOnline || prefs.aiRuntimeMode === 'offline-deterministic') return;
+    if (q.length < 3 || !isOnline) return;
 
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
@@ -584,7 +631,7 @@ export default function App() {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [searchQuery, isOnline, prefs.languageCode, prefs.aiRuntimeMode]);
+  }, [searchQuery, isOnline, prefs.languageCode]);
 
   useEffect(() => {
     return () => {
@@ -607,7 +654,7 @@ export default function App() {
       return;
     }
     setLabels(UI_LABELS.en);
-    if (!isOnline || prefs.aiRuntimeMode === 'offline-deterministic') return;
+    if (!isOnline) return;
 
     let cancelled = false;
     setTranslatingLang(true);
@@ -621,7 +668,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [prefs.languageCode, currentLang.englishName, isOnline, prefs.aiRuntimeMode]);
+  }, [prefs.languageCode, currentLang.englishName, isOnline]);
 
   // Keyboard Escape handler (mirrors Android hardware back button)
   useEffect(() => {
@@ -672,7 +719,7 @@ export default function App() {
   const handleToggleSave = (recipe: Recipe) => {
     setSavedIds((prev) => {
       const exists = prev.includes(recipe.id);
-      showToast(exists ? 'Removed from bookmarks' : 'Saved for offline cooking');
+      showToast(exists ? 'Removed from bookmarks' : 'Saved to bookmarks');
       void syncSavedRecipeToBackend({
         recipeId: recipe.id,
         title: recipe.localizedTitles?.[prefs.languageCode] ?? recipe.title,
@@ -1177,6 +1224,34 @@ export default function App() {
               >
                 <Globe className="h-4 w-4" aria-hidden="true" />
               </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthModalMode('signin');
+                  setAuthModalOpen(true);
+                }}
+                aria-label={user ? `Account (${ROLE_LABELS[role]})` : 'Sign In'}
+                title={user ? `${userProfile?.displayName || user.email || 'Account'} · ${ROLE_LABELS[role]}` : 'Sign In or Create Account'}
+                className={`relative flex h-9 shrink-0 items-center gap-1.5 rounded-xl border px-2 sm:px-2.5 text-xs font-bold transition active:scale-95 ${
+                  user
+                    ? 'border-[#1B7A43]/40 bg-[#ECFDF5] text-[#1B7A43]'
+                    : 'border-[#EFE6D5] bg-white text-[#1F2937] hover:border-[#1B7A43]'
+                }`}
+              >
+                <UserIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span className="hidden sm:inline whitespace-nowrap">
+                  {user
+                    ? (userProfile?.displayName?.split(' ')[0] || ROLE_LABELS[role])
+                    : 'Sign In'}
+                </span>
+                {user && (
+                  <span
+                    className="h-1.5 w-1.5 rounded-full bg-[#1B7A43] sm:hidden"
+                    aria-hidden="true"
+                  />
+                )}
+              </button>
             </div>
           </div>
         </header>
@@ -1212,14 +1287,6 @@ export default function App() {
                   <X className="h-3.5 w-3.5" aria-hidden="true" />
                 </button>
               </div>
-            </div>
-          )}
-
-          {/* Subtle non-intrusive offline notice */}
-          {!isOnline && (
-            <div className="mb-4 flex items-center gap-2 rounded-2xl bg-[#FFFBEB] px-4 py-2.5 text-xs font-semibold text-[#92400E] border border-[#FDE68A]">
-              <WifiOff className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>Offline mode — recipes, swaps, pricing math, and Cook Mode timers work 100% locally.</span>
             </div>
           )}
 
@@ -1806,6 +1873,10 @@ export default function App() {
                   onOpenLanguageModal={() => setLanguageModalOpen(true)}
                   onResetStorage={handleResetStorage}
                   onOpenAdminPortal={openAdminRoute}
+                  onOpenAuthModal={(mode = 'signin') => {
+                    setAuthModalMode(mode);
+                    setAuthModalOpen(true);
+                  }}
                 />
               </Suspense>
             </ErrorBoundary>
@@ -2014,7 +2085,28 @@ export default function App() {
             </ErrorBoundary>
           )}
         </AnimatePresence>
+
+        {authModalOpen && (
+          <ErrorBoundary sectionName="Account & Sign In" onReset={() => setAuthModalOpen(false)}>
+            <Suspense fallback={null}>
+              <LazyAuthModal
+                open={authModalOpen}
+                initialMode={authModalMode}
+                onClose={() => setAuthModalOpen(false)}
+                onOpenStaffPortal={openAdminRoute}
+              />
+            </Suspense>
+          </ErrorBoundary>
+        )}
       </div>
     </MotionConfig>
+  );
+}
+
+export default function App() {
+  return (
+    <AuthProvider>
+      <KitchenAIApp />
+    </AuthProvider>
   );
 }

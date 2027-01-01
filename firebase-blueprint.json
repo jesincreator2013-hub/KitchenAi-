@@ -187,6 +187,36 @@
       },
       "required": ["storeName", "whatsappNumber", "announcement", "updatedAt", "updatedBy"]
     },
+    "PublicStoreInfo": {
+      "title": "Public Store Announcement",
+      "description": "Public non-PII store name and announcement banner (never stores WhatsApp numbers or secrets).",
+      "type": "object",
+      "properties": {
+        "storeName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Store display name."
+        },
+        "announcement": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Public store announcement text."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-modified timestamp."
+        },
+        "updatedBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Admin UID who updated the public announcement."
+        }
+      },
+      "required": ["storeName", "announcement", "updatedAt", "updatedBy"]
+    },
     "AuditLog": {
       "title": "Audit Log",
       "description": "Immutable admin-only action log recording catalog, order, inquiry, and settings changes.",
@@ -200,7 +230,7 @@
         },
         "targetType": {
           "type": "string",
-          "enum": ["catalogItem", "order", "inquiry", "settings"],
+          "enum": ["catalogItem", "order", "inquiry", "settings", "role"],
           "description": "Entity type affected."
         },
         "targetId": {
@@ -273,6 +303,97 @@
         }
       },
       "required": ["name", "contact", "message", "status", "createdAt"]
+    },
+    "UserProfile": {
+      "title": "User Profile",
+      "description": "Non-PII account profile document for signed-in users. Role defaults to member on create and cannot be escalated by non-admins.",
+      "type": "object",
+      "properties": {
+        "displayName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80,
+          "description": "User display name."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["member", "editor", "admin"],
+          "description": "Account role (always member on self-create; editable only by admin)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable account creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update timestamp."
+        }
+      },
+      "required": ["displayName", "role", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "User Private Info",
+      "description": "Owner-only PII and personal saved recipe IDs isolated in private subcollection.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 120,
+          "description": "User account email."
+        },
+        "savedRecipeIds": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "description": "Saved recipe IDs synced to the user's account."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update timestamp."
+        }
+      },
+      "required": ["email", "savedRecipeIds", "updatedAt"]
+    },
+    "UserRoleRecord": {
+      "title": "User Role Record",
+      "description": "Admin-managed role assignment record granting editor or member permissions.",
+      "type": "object",
+      "properties": {
+        "role": {
+          "type": "string",
+          "enum": ["member", "editor", "admin"],
+          "description": "Assigned role."
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Optional user display name."
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Optional admin note for assignment."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of role assignment."
+        },
+        "updatedBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Admin UID who assigned this role."
+        }
+      },
+      "required": ["role", "displayName", "note", "updatedAt", "updatedBy"]
     }
   },
   "firestore": {
@@ -280,9 +401,21 @@
       "schema": { "$ref": "#/entities/AdminRecord" },
       "description": "Server-managed admin UID allowlist. Client writes are forbidden; signed-in users may read only their own doc."
     },
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Non-PII user display profile (owner or admin read/write; admin list; role fixed to member on self-create)."
+    },
+    "/users/{uid}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Owner-isolated PII and account workspace data (owner or admin read/write only)."
+    },
+    "/roles/{uid}": {
+      "schema": { "$ref": "#/entities/UserRoleRecord" },
+      "description": "Admin-managed RBAC role assignments (owner read only; admin read/write only)."
+    },
     "/catalogItems/{itemId}": {
       "schema": { "$ref": "#/entities/CatalogItem" },
-      "description": "Public catalog collection (readable by everyone without login; writable only by admin)."
+      "description": "Public catalog collection (readable by everyone without login; writable by editor or admin)."
     },
     "/orders/{orderId}": {
       "schema": { "$ref": "#/entities/OrderRecord" },
@@ -292,9 +425,13 @@
       "schema": { "$ref": "#/entities/AdminSettings" },
       "description": "Admin-only store settings."
     },
+    "/publicStore/{docId}": {
+      "schema": { "$ref": "#/entities/PublicStoreInfo" },
+      "description": "Public non-PII store announcement document (get only; list forbidden; admin writes only)."
+    },
     "/auditLogs/{logId}": {
       "schema": { "$ref": "#/entities/AuditLog" },
-      "description": "Admin-only immutable audit logs."
+      "description": "Admin-only immutable audit logs (editors may append catalogItem logs)."
     },
     "/inquiries/{inquiryId}": {
       "schema": { "$ref": "#/entities/InquiryRecord" },

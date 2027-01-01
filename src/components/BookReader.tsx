@@ -5,7 +5,6 @@ import {
   BookmarkCheck,
   ChevronLeft,
   ChevronRight,
-  Download,
   ExternalLink,
   Loader2,
   Sparkles,
@@ -15,7 +14,6 @@ import {
 import {
   getBookmarkedChapterFallback,
   loadBookChaptersOnDemand,
-  saveCookbookOffline,
   updateCookbookBookmark,
 } from '../services/cookbookService';
 import {speakWithWordHighlight, stopBrowserTTS} from '../services/voiceService';
@@ -31,7 +29,7 @@ interface BookReaderProps {
   languageCode: string;
   voiceSettings: VoiceSettings;
   onClose: () => void;
-  onSavedOffline: (updated: CookbookItem) => void;
+  onSavedOffline?: (updated: CookbookItem) => void;
   onExtractRecipe: (chapterText: string, bookTitle: string, chapterTitle: string) => Promise<void>;
 }
 
@@ -93,8 +91,6 @@ export function BookReader({
   const [theme, setTheme] = useState<CookbookTheme>('cream');
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [activeWordIdx, setActiveWordIdx] = useState(-1);
-  const [savingOffline, setSavingOffline] = useState(false);
-  const [savedOffline, setSavedOffline] = useState(Boolean(book.savedOffline));
   const [extracting, setExtracting] = useState(false);
 
   useEffect(() => {
@@ -169,36 +165,8 @@ export function BookReader({
 
   const handleBookmarkChapter = async () => {
     setBookmarkedIdx(chapterIdx);
-    const updatedBook: CookbookItem = {
-      ...book,
-      chapters,
-      bookmarkedChapter: chapterIdx,
-    };
     await updateCookbookBookmark(book.id, chapterIdx);
-    if (savedOffline) {
-      await saveCookbookOffline(updatedBook);
-      onSavedOffline({...updatedBook, savedOffline: true});
-    }
     setLoadNotice(`Bookmarked "${currentChapter?.title || `Page ${chapterIdx + 1}`}"`);
-  };
-
-  const handleSaveForOffline = async () => {
-    if (savingOffline || chapters.length === 0) return;
-    setSavingOffline(true);
-    try {
-      const updatedBook: CookbookItem = {
-        ...book,
-        chapters,
-        savedOffline: true,
-        bookmarkedChapter: bookmarkedIdx,
-      };
-      await saveCookbookOffline(updatedBook);
-      setSavedOffline(true);
-      onSavedOffline(updatedBook);
-      setLoadNotice('Saved chapters to local IndexedDB for offline reading.');
-    } finally {
-      setSavingOffline(false);
-    }
   };
 
   const handleExtract = async () => {
@@ -301,21 +269,6 @@ export function BookReader({
                 <Bookmark className="h-3.5 w-3.5" aria-hidden="true" />
               )}
               <span className="hidden sm:inline">Bookmark</span>
-            </button>
-
-            {/* Save for Offline */}
-            <button
-              type="button"
-              disabled={savingOffline || loading || chapters.length === 0}
-              onClick={() => void handleSaveForOffline()}
-              className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs font-bold min-h-[36px] disabled:opacity-50 ${
-                savedOffline
-                  ? 'border-[#1B7A43] bg-[#1B7A43]/15 text-[#1B7A43]'
-                  : styles.buttonBg
-              }`}
-            >
-              <Download className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{savedOffline ? 'Saved Offline' : savingOffline ? 'Saving...' : 'Save for Offline'}</span>
             </button>
 
             {/* Read Aloud (TTS) */}

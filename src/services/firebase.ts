@@ -1,5 +1,5 @@
 import { initializeApp, getApps, type FirebaseApp } from 'firebase/app';
-import { getAuth, type Auth } from 'firebase/auth';
+import { GoogleAuthProvider, getAuth, type Auth } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore, type Firestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
@@ -66,6 +66,12 @@ export const auth = (() => {
     cachedAuth = getAuth(app);
   }
   return cachedAuth;
+})();
+
+export const googleAuthProvider = (() => {
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'select_account' });
+  return provider;
 })();
 
 export function getFirebaseProjectInfo() {

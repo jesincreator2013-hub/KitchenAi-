@@ -27,6 +27,11 @@ import {
   validateInquiryInput,
   validateOrderInput,
 } from '../config/adminConfig';
+import {
+  type AppRole,
+  type AssignableRole,
+  validateRoleAssignmentInput,
+} from '../config/rbac';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
 import {
   checkBotProtection,
@@ -71,6 +76,44 @@ export interface AuditLogDoc {
   actorUid: string;
   actorEmail: string;
   createdAt?: Timestamp | null;
+}
+
+export interface UserProfileDoc {
+  uid: string;
+  displayName: string;
+  role: Exclude<AppRole, 'guest'>;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface UserPrivateDoc {
+  email: string;
+  savedRecipeIds: string[];
+  updatedAt?: Timestamp | null;
+}
+
+export interface UserRoleDoc {
+  uid: string;
+  role: Exclude<AppRole, 'guest'>;
+  displayName: string;
+  note: string;
+  updatedAt?: Timestamp | null;
+  updatedBy?: string;
+}
+
+export interface UserAccountState {
+  profile: UserProfileDoc | null;
+  privateInfo: UserPrivateDoc | null;
+  assignedRole: UserRoleDoc | null;
+}
+
+export interface AdminManagedUserRow {
+  uid: string;
+  displayName: string;
+  profileRole: Exclude<AppRole, 'guest'>;
+  assignedRole: Exclude<AppRole, 'guest'> | null;
+  note: string;
+  updatedAt?: Timestamp | null;
 }
 
 function getRequiredAdminUid(): { uid: string; email: string } {
@@ -472,5 +515,218 @@ export async function listAuditLogsAdmin(): Promise<AuditLogDoc[]> {
     }));
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Authenticated Member Profiles, Private Bookmark Sync & Admin RBAC Roles
+// ---------------------------------------------------------------------------
+export async function ensureUserAccountDocs(params: {
+  uid: string;
+  displayName?: string | null;
+  email?: string | null;
+}): Promise<void> {
+  const uid = params.uid.trim();
+  if (!uid) return;
+
+  const fallbackName =
+    trimText(params.displayName, 80) ||
+    trimText((params.email || '').split('@')[0], 80) ||
+    'KitchenAI Member';
+  const safeDisplayName = fallbackName.length >= 2 ? fallbackName : 'KitchenAI Member';
+  const safeEmail = trimText(params.email, 120);
+
+  try {
+    const profileRef = doc(db, 'users', uid);
+    const profileSnap = await getDoc(profileRef);
+    if (!profileSnap.exists()) {
+      await setDoc(profileRef, {
+        displayName: safeDisplayName,
+        role: 'member',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    console.warn('[users] Unable to initialize user profile:', err);
+  }
+
+  try {
+    const privateRef = doc(db, 'users', uid, 'private', 'profile');
+    const privateSnap = await getDoc(privateRef);
+    if (!privateSnap.exists()) {
+      await setDoc(privateRef, {
+        email: safeEmail,
+        savedRecipeIds: [],
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    console.warn('[users/private] Unable to initialize private profile:', err);
+  }
+}
+
+export async function getUserAccountState(uid: string): Promise<UserAccountState> {
+  if (!uid) {
+    return { profile: null, privateInfo: null, assignedRole: null };
+  }
+
+  let profile: UserProfileDoc | null = null;
+  let privateInfo: UserPrivateDoc | null = null;
+  let assignedRole: UserRoleDoc | null = null;
+
+  const [profileRes, privateRes, roleRes] = await Promise.allSettled([
+    getDoc(doc(db, 'users', uid)),
+    getDoc(doc(db, 'users', uid, 'private', 'profile')),
+    getDoc(doc(db, 'roles', uid)),
+  ]);
+
+  if (profileRes.status === 'fulfilled' && profileRes.value.exists()) {
+    const data = profileRes.value.data() as Omit<UserProfileDoc, 'uid'>;
+    profile = { uid, ...data };
+  }
+
+  if (privateRes.status === 'fulfilled' && privateRes.value.exists()) {
+    const data = privateRes.value.data() as UserPrivateDoc;
+    privateInfo = {
+      email: typeof data.email === 'string' ? data.email : '',
+      savedRecipeIds: Array.isArray(data.savedRecipeIds)
+        ? data.savedRecipeIds.filter((x): x is string => typeof x === 'string')
+        : [],
+      updatedAt: data.updatedAt ?? null,
+    };
+  }
+
+  if (roleRes.status === 'fulfilled' && roleRes.value.exists()) {
+    const data = roleRes.value.data() as Omit<UserRoleDoc, 'uid'>;
+    assignedRole = { uid, ...data };
+  }
+
+  return { profile, privateInfo, assignedRole };
+}
+
+export async function syncUserSavedRecipesFirestore(
+  uid: string,
+  email: string,
+  savedRecipeIds: string[]
+): Promise<void> {
+  if (!uid) return;
+  const cleanIds = Array.from(
+    new Set(savedRecipeIds.filter((id) => typeof id === 'string' && id.trim().length > 0))
+  ).slice(0, 100);
+  const cleanEmail = trimText(email, 120);
+  const privateRef = doc(db, 'users', uid, 'private', 'profile');
+
+  try {
+    const snap = await getDoc(privateRef);
+    if (!snap.exists()) {
+      await setDoc(privateRef, {
+        email: cleanEmail,
+        savedRecipeIds: cleanIds,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(privateRef, {
+        email: cleanEmail,
+        savedRecipeIds: cleanIds,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    console.warn('[users/private] Bookmark sync skipped:', err);
+  }
+}
+
+export async function listUserProfilesAndRolesAdmin(): Promise<AdminManagedUserRow[]> {
+  getRequiredAdminUid();
+  try {
+    const [usersSnap, rolesSnap] = await Promise.all([
+      getDocs(query(collection(db, 'users'), orderBy('updatedAt', 'desc'), limit(50))),
+      getDocs(query(collection(db, 'roles'), limit(50))),
+    ]);
+
+    const roleMap = new Map<string, UserRoleDoc>();
+    for (const d of rolesSnap.docs) {
+      const data = d.data() as Omit<UserRoleDoc, 'uid'>;
+      roleMap.set(d.id, { uid: d.id, ...data });
+    }
+
+    const rows = new Map<string, AdminManagedUserRow>();
+    for (const d of usersSnap.docs) {
+      const p = d.data() as Omit<UserProfileDoc, 'uid'>;
+      const roleRec = roleMap.get(d.id);
+      rows.set(d.id, {
+        uid: d.id,
+        displayName: p.displayName || roleRec?.displayName || 'Member',
+        profileRole: p.role || 'member',
+        assignedRole: roleRec?.role ?? null,
+        note: roleRec?.note || '',
+        updatedAt: roleRec?.updatedAt ?? p.updatedAt ?? null,
+      });
+    }
+
+    for (const [uid, roleRec] of roleMap.entries()) {
+      if (!rows.has(uid)) {
+        rows.set(uid, {
+          uid,
+          displayName: roleRec.displayName || 'Assigned Staff',
+          profileRole: roleRec.role || 'member',
+          assignedRole: roleRec.role,
+          note: roleRec.note || '',
+          updatedAt: roleRec.updatedAt ?? null,
+        });
+      }
+    }
+
+    return Array.from(rows.values());
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'users');
+  }
+}
+
+export async function assignUserRoleAdmin(params: {
+  targetUid: string;
+  role: AssignableRole;
+  displayName?: string;
+  note?: string;
+}): Promise<void> {
+  const validationError = validateRoleAssignmentInput(params);
+  if (validationError) throw new Error(validationError);
+
+  const { uid } = getRequiredAdminUid();
+  const targetUid = params.targetUid.trim();
+  const safeDisplayName = trimText(params.displayName, 80);
+  const safeNote = trimText(params.note, 200);
+
+  try {
+    await setDoc(doc(db, 'roles', targetUid), {
+      role: params.role,
+      displayName: safeDisplayName,
+      note: safeNote,
+      updatedAt: serverTimestamp(),
+      updatedBy: uid,
+    });
+
+    // Keep /users/{targetUid}.role synchronized if the profile already exists
+    try {
+      const userSnap = await getDoc(doc(db, 'users', targetUid));
+      if (userSnap.exists()) {
+        await updateDoc(doc(db, 'users', targetUid), {
+          role: params.role,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch {
+      // Non-fatal if user hasn't created a /users/{uid} profile yet
+    }
+
+    await writeAuditLog(
+      'assign_role',
+      'role',
+      targetUid,
+      `Assigned "${params.role}" role to ${safeDisplayName || targetUid}`
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `roles/${targetUid}`);
   }
 }

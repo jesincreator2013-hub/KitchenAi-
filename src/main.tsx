@@ -1,5 +1,4 @@
 import { createRoot } from 'react-dom/client';
-import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import './index.css';
@@ -34,16 +33,37 @@ if (typeof window !== 'undefined') {
   });
 }
 
-if (import.meta.env.PROD) {
+// Clean up any previously registered offline service workers or Workbox caches.
+if (typeof window !== 'undefined') {
   try {
-    registerSW({
-      immediate: true,
-      onRegisterError(err) {
-        console.warn('[KitchenAI SW] Registration skipped:', err);
-      },
-    });
-  } catch (err) {
-    console.warn('[KitchenAI SW] Unavailable in this environment:', err);
+    if ('serviceWorker' in navigator) {
+      void navigator.serviceWorker
+        .getRegistrations()
+        .then((registrations) => {
+          for (const reg of registrations) {
+            void reg.unregister();
+          }
+        })
+        .catch(() => {
+          // Ignore cleanup errors
+        });
+    }
+    if ('caches' in window) {
+      void window.caches
+        .keys()
+        .then((keys) => {
+          for (const key of keys) {
+            if (/workbox|precache|google-fonts-cache|gstatic-fonts-cache/i.test(key)) {
+              void window.caches.delete(key);
+            }
+          }
+        })
+        .catch(() => {
+          // Ignore cache cleanup errors
+        });
+    }
+  } catch {
+    // Ignore restricted frame errors
   }
 }
 

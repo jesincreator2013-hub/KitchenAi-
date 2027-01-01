@@ -721,8 +721,6 @@ const HELIUM_HEAD_START_MS = 4000;
 type RecipeModelId =
   | 'gemini-helium'
   | 'gemini-4-hydrogen'
-  | 'gemini-3.8-flash'
-  | 'gemini-3.6-flash'
   | 'gemini-3.5-flash-lite';
 
 function stripJsonFences(raw: string): string {
@@ -1091,9 +1089,8 @@ app.post('/api/ai/generate-recipe/gemini-flash', async (req, res) => {
   const strongThinking: ServerThinkingLevel = thinkingLevel === 'minimal' ? 'low' : thinkingLevel;
   const attempts: Array<{model: RecipeModelId; thinking: ServerThinkingLevel; label: string}> = [
     {model: 'gemini-4-hydrogen', thinking: strongThinking, label: 'Gemini 4 Hydrogen'},
-    {model: 'gemini-3.8-flash', thinking: strongThinking, label: 'Gemini 3 Flash'},
+    {model: 'gemini-helium', thinking: strongThinking, label: 'Gemini Helium'},
     {model: 'gemini-3.5-flash-lite', thinking: thinkingLevel, label: 'Gemini 3 Flash Lite'},
-    {model: 'gemini-3.6-flash', thinking: strongThinking, label: 'Gemini 3 Flash'},
   ];
 
   const deadline = Date.now() + PROVIDER_TIMEOUT_MS;
@@ -1761,8 +1758,6 @@ interface RouterHealthResult {
 const ROUTER_GEMINI_MODELS = [
   'gemini-helium',
   'gemini-4-hydrogen',
-  'gemini-3.8-flash',
-  'gemini-3.6-flash',
   'gemini-3.5-flash-lite',
 ] as const;
 const ROUTER_GROQ_MODELS = [

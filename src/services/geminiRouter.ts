@@ -14,8 +14,6 @@ export type FreeTierModelId =
   | 'auto'
   | 'gemini-helium'
   | 'gemini-4-hydrogen'
-  | 'gemini-3.8-flash'
-  | 'gemini-3.6-flash'
   | 'gemini-3.5-flash-lite';
 
 export type ByokProviderId = ProviderId;

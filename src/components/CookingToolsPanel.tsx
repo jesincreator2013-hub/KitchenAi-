@@ -147,7 +147,7 @@ export function CookingToolsPanel({
             Kitchen Planner &amp; List
           </h2>
           <p className="text-xs text-[#5C6573]">
-            Saved locally on your device for fast offline cooking.
+            Saved on your device for quick access while cooking.
           </p>
         </div>
 

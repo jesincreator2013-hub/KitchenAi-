@@ -14,6 +14,7 @@ import {
   Settings,
   ShieldCheck,
   Trash2,
+  Users,
   X,
 } from 'lucide-react';
 import {
@@ -26,8 +27,15 @@ import {
   type OrderInput,
   type OrderStatus,
 } from '../config/adminConfig';
+import {
+  ASSIGNABLE_ROLES,
+  ROLE_LABELS,
+  type AppPermission,
+  type AssignableRole,
+} from '../config/rbac';
 import { useAdminAuth } from '../context/AdminAuthContext';
 import {
+  assignUserRoleAdmin,
   createCatalogItem,
   createOrderAdmin,
   deleteCatalogItem,
@@ -38,10 +46,12 @@ import {
   listAuditLogsAdmin,
   listInquiriesAdmin,
   listOrdersAdmin,
+  listUserProfilesAndRolesAdmin,
   saveAdminSettings,
   updateCatalogItem,
   updateInquiryStatusAdmin,
   updateOrderAdmin,
+  type AdminManagedUserRow,
   type AuditLogDoc,
   type CatalogItemDoc,
   type InquiryDoc,
@@ -51,7 +61,7 @@ import { AdminLoginPage } from './AdminLoginPage';
 import { toSafeErrorMessage } from '../utils/formSecurity';
 import { isTurnstileConfigured } from '../components/TurnstileWidget';
 
-type AdminTab = 'catalog' | 'orders' | 'inquiries' | 'settings' | 'logs' | 'status';
+type AdminTab = 'catalog' | 'orders' | 'inquiries' | 'settings' | 'roles' | 'logs' | 'status';
 
 interface HealthCheckSnapshot {
   appLoaded: boolean;
@@ -121,7 +131,16 @@ function formatTimestamp(ts?: { toDate?: () => Date } | null): string {
 }
 
 export function AdminPanel({ onBackToApp }: AdminPanelProps) {
-  const { authReady, user, checkingAdmin, isAuthorizedAdmin, signOutAdmin } = useAdminAuth();
+  const {
+    authReady,
+    user,
+    checkingAdmin,
+    isAuthorizedAdmin,
+    isElevatedStaff,
+    role,
+    hasPermission,
+    signOutAdmin,
+  } = useAdminAuth();
   const [tab, setTab] = useState<AdminTab>('catalog');
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -132,6 +151,7 @@ export function AdminPanel({ onBackToApp }: AdminPanelProps) {
   const [orders, setOrders] = useState<OrderDoc[]>([]);
   const [inquiries, setInquiries] = useState<InquiryDoc[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogDoc[]>([]);
+  const [managedUsers, setManagedUsers] = useState<AdminManagedUserRow[]>([]);
 
   const [editingItemId, setEditingItemId] = useState<string | null>(null);
   const [itemForm, setItemForm] = useState<CatalogItemInput>(EMPTY_ITEM_FORM);
@@ -140,6 +160,17 @@ export function AdminPanel({ onBackToApp }: AdminPanelProps) {
   const [orderForm, setOrderForm] = useState<OrderInput>(EMPTY_ORDER_FORM);
 
   const [settingsForm, setSettingsForm] = useState<AdminSettingsInput>(EMPTY_SETTINGS_FORM);
+  const [roleForm, setRoleForm] = useState<{
+    targetUid: string;
+    displayName: string;
+    role: AssignableRole;
+    note: string;
+  }>({
+    targetUid: '',
+    displayName: '',
+    role: 'editor',
+    note: '',
+  });
   const [inquiryNotesDraft, setInquiryNotesDraft] = useState<Record<string, string>>({});
   const [healthStatus, setHealthStatus] = useState<HealthCheckSnapshot | null>(null);
 
@@ -151,21 +182,21 @@ export function AdminPanel({ onBackToApp }: AdminPanelProps) {
 
   const loadTabData = useCallback(
     async (targetTab: AdminTab) => {
-      if (!user || !isAuthorizedAdmin) return;
+      if (!user || !isElevatedStaff) return;
       setLoading(true);
       setErrorMsg(null);
       try {
-        if (targetTab === 'catalog') {
+        if (targetTab === 'catalog' && hasPermission('manage:catalog')) {
           setCatalogItems(await listAllCatalogItemsAdmin());
-        } else if (targetTab === 'orders') {
+        } else if (targetTab === 'orders' && hasPermission('manage:orders')) {
           setOrders(await listOrdersAdmin());
-        } else if (targetTab === 'inquiries') {
+        } else if (targetTab === 'inquiries' && hasPermission('manage:inquiries')) {
           const list = await listInquiriesAdmin();
           setInquiries(list);
           setInquiryNotesDraft(
             Object.fromEntries(list.map((inq) => [inq.id, inq.adminNotes || '']))
           );
-        } else if (targetTab === 'settings') {
+        } else if (targetTab === 'settings' && hasPermission('manage:settings')) {
           const s = await getAdminSettings();
           if (s) {
             setSettingsForm({
@@ -174,9 +205,11 @@ export function AdminPanel({ onBackToApp }: AdminPanelProps) {
               announcement: s.announcement,
             });
           }
-        } else if (targetTab === 'logs') {
+        } else if (targetTab === 'roles' && hasPermission('manage:roles')) {
+          setManagedUsers(await listUserProfilesAndRolesAdmin());
+        } else if (targetTab === 'logs' && hasPermission('view:audit_logs')) {
           setAuditLogs(await listAuditLogsAdmin());
-        } else if (targetTab === 'status') {
+        } else if (targetTab === 'status' && isAuthorizedAdmin) {
           const online = typeof navigator !== 'undefined' ? navigator.onLine : true;
           const checkedAt = new Date().toISOString();
           try {
@@ -228,17 +261,17 @@ export function AdminPanel({ onBackToApp }: AdminPanelProps) {
         setLoading(false);
       }
     },
-    [user, isAuthorizedAdmin]
+    [user, isElevatedStaff, isAuthorizedAdmin, hasPermission]
   );
 
   useEffect(() => {
-    if (authReady && !checkingAdmin && user && isAuthorizedAdmin) {
+    if (authReady && !checkingAdmin && user && isElevatedStaff) {
       void loadTabData(tab);
     }
-  }, [authReady, checkingAdmin, user, isAuthorizedAdmin, tab, loadTabData]);
+  }, [authReady, checkingAdmin, user, isElevatedStaff, tab, loadTabData]);
 
-  // Strict route guard — redirect unauthenticated or non-admin users to Admin Login / Access Denied
-  if (!authReady || checkingAdmin || !user || !isAuthorizedAdmin) {
+  // Strict route guard — redirect unauthenticated or non-staff users to Staff/Admin Login
+  if (!authReady || checkingAdmin || !user || !isElevatedStaff) {
     return <AdminLoginPage onBackToApp={onBackToApp} />;
   }
 
@@ -393,14 +426,42 @@ export function AdminPanel({ onBackToApp }: AdminPanelProps) {
     }
   };
 
-  const adminTabs: Array<{ id: AdminTab; label: string; icon: typeof Package }> = [
-    { id: 'catalog', label: 'Catalog Items', icon: Package },
-    { id: 'orders', label: 'WhatsApp Orders', icon: ClipboardList },
-    { id: 'inquiries', label: 'Inquiries', icon: MessageSquare },
-    { id: 'settings', label: 'Store Settings', icon: Settings },
-    { id: 'logs', label: 'Audit Logs', icon: History },
-    { id: 'status', label: 'Status', icon: Activity },
+  const handleSaveRoleAssignment = async (e: FormEvent) => {
+    e.preventDefault();
+    if (busy || !hasPermission('manage:roles')) return;
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      await assignUserRoleAdmin(roleForm);
+      showNotice(`Assigned "${ROLE_LABELS[roleForm.role]}" role to ${roleForm.displayName || roleForm.targetUid}.`);
+      setRoleForm({ targetUid: '', displayName: '', role: 'editor', note: '' });
+      await loadTabData('roles');
+    } catch (err) {
+      setErrorMsg(formatFriendlyError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const allTabs: Array<{
+    id: AdminTab;
+    label: string;
+    icon: typeof Package;
+    allowed: boolean;
+  }> = [
+    { id: 'catalog', label: 'Catalog Items', icon: Package, allowed: hasPermission('manage:catalog') },
+    { id: 'orders', label: 'WhatsApp Orders', icon: ClipboardList, allowed: hasPermission('manage:orders') },
+    { id: 'inquiries', label: 'Inquiries', icon: MessageSquare, allowed: hasPermission('manage:inquiries') },
+    { id: 'settings', label: 'Store Settings', icon: Settings, allowed: hasPermission('manage:settings') },
+    { id: 'roles', label: 'User Roles', icon: Users, allowed: hasPermission('manage:roles') },
+    { id: 'logs', label: 'Audit Logs', icon: History, allowed: hasPermission('view:audit_logs') },
+    { id: 'status', label: 'Status', icon: Activity, allowed: isAuthorizedAdmin },
   ];
+
+  const adminTabs = allTabs.filter((t) => t.allowed);
+  const activeTab: AdminTab = adminTabs.some((t) => t.id === tab)
+    ? tab
+    : (adminTabs[0]?.id ?? 'catalog');
 
   return (
     <div className="min-h-screen bg-[#FFF8EE] text-[#1F2937]">
@@ -412,9 +473,20 @@ export function AdminPanel({ onBackToApp }: AdminPanelProps) {
               <ShieldCheck className="h-5 w-5" aria-hidden="true" />
             </div>
             <div className="min-w-0">
-              <h1 className="font-display text-base sm:text-lg font-bold text-[#1F2937] truncate">
-                KitchenAI Admin Panel
-              </h1>
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="font-display text-base sm:text-lg font-bold text-[#1F2937] truncate">
+                  KitchenAI Staff Portal
+                </h1>
+                <span
+                  className={`rounded-md px-2 py-0.5 text-[10px] font-bold ${
+                    role === 'admin'
+                      ? 'bg-[#1B7A43] text-white'
+                      : 'bg-[#F58220] text-white'
+                  }`}
+                >
+                  {ROLE_LABELS[role]}
+                </span>
+              </div>
               <p className="text-[11px] text-[#5C6573] truncate">{user.email}</p>
             </div>
           </div>
@@ -423,7 +495,7 @@ export function AdminPanel({ onBackToApp }: AdminPanelProps) {
             <button
               type="button"
               disabled={loading}
-              onClick={() => void loadTabData(tab)}
+              onClick={() => void loadTabData(activeTab)}
               className="inline-flex items-center gap-1.5 rounded-xl border border-[#EFE6D5] bg-white px-3 py-2 text-xs font-bold text-[#1F2937] hover:border-[#1B7A43] disabled:opacity-60 min-h-[38px]"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
@@ -454,7 +526,7 @@ export function AdminPanel({ onBackToApp }: AdminPanelProps) {
         <nav aria-label="Admin sections" className="flex gap-2 overflow-x-auto pb-1">
           {adminTabs.map((t) => {
             const Icon = t.icon;
-            const active = tab === t.id;
+            const active = activeTab === t.id;
             return (
               <button
                 key={t.id}
@@ -492,7 +564,7 @@ export function AdminPanel({ onBackToApp }: AdminPanelProps) {
         )}
 
         {/* TAB 1: Catalog Items */}
-        {tab === 'catalog' && (
+        {activeTab === 'catalog' && hasPermission('manage:catalog') && (
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
             <form
               onSubmit={(e) => void handleSaveCatalogItem(e)}
@@ -693,15 +765,17 @@ export function AdminPanel({ onBackToApp }: AdminPanelProps) {
                         >
                           <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => void handleDeleteCatalogItem(item)}
-                          aria-label={`Delete ${item.title}`}
-                          className="rounded-lg border border-[#FEE2E2] bg-[#FEF2F2] p-2 text-[#DC2626] hover:bg-[#FEE2E2]"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
+                        {isAuthorizedAdmin && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleDeleteCatalogItem(item)}
+                            aria-label={`Delete ${item.title}`}
+                            className="rounded-lg border border-[#FEE2E2] bg-[#FEF2F2] p-2 text-[#DC2626] hover:bg-[#FEE2E2]"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        )}
                       </div>
                     </article>
                   ))}
@@ -712,7 +786,7 @@ export function AdminPanel({ onBackToApp }: AdminPanelProps) {
         )}
 
         {/* TAB 2: WhatsApp Orders (Admin-Only) */}
-        {tab === 'orders' && (
+        {activeTab === 'orders' && hasPermission('manage:orders') && (
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
             <form
               onSubmit={(e) => void handleSaveOrder(e)}
@@ -914,7 +988,7 @@ export function AdminPanel({ onBackToApp }: AdminPanelProps) {
         )}
 
         {/* TAB 3: Inquiries (Admin-Only Review) */}
-        {tab === 'inquiries' && (
+        {activeTab === 'inquiries' && hasPermission('manage:inquiries') && (
           <section className="rounded-3xl border border-[#EFE6D5] bg-white p-5 space-y-3">
             <h2 className="text-base font-bold text-[#1F2937]">Customer Inquiries ({inquiries.length})</h2>
             <p className="text-xs text-[#5C6573]">
@@ -991,7 +1065,7 @@ export function AdminPanel({ onBackToApp }: AdminPanelProps) {
         )}
 
         {/* TAB 4: Store Settings */}
-        {tab === 'settings' && (
+        {activeTab === 'settings' && hasPermission('manage:settings') && (
           <form
             onSubmit={(e) => void handleSaveSettings(e)}
             className="max-w-xl rounded-3xl border border-[#EFE6D5] bg-white p-5 sm:p-6 space-y-4"
@@ -1056,8 +1130,162 @@ export function AdminPanel({ onBackToApp }: AdminPanelProps) {
           </form>
         )}
 
-        {/* TAB 5: Immutable Audit Logs */}
-        {tab === 'logs' && (
+        {/* TAB 5: Admin-Only User Roles & RBAC */}
+        {activeTab === 'roles' && hasPermission('manage:roles') && (
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+            <form
+              onSubmit={(e) => void handleSaveRoleAssignment(e)}
+              className="lg:col-span-5 rounded-3xl border border-[#EFE6D5] bg-white p-5 space-y-3 h-fit"
+            >
+              <div>
+                <h2 className="text-base font-bold text-[#1F2937]">Assign Staff or Member Role</h2>
+                <p className="text-xs text-[#5C6573]">
+                  Grant <strong>Store Editor</strong> access to manage catalog items without exposing orders, inquiries, or settings.
+                </p>
+              </div>
+
+              <div>
+                <label htmlFor="role-uid" className="block text-xs font-bold mb-1">
+                  Firebase User UID *
+                </label>
+                <input
+                  id="role-uid"
+                  required
+                  maxLength={128}
+                  value={roleForm.targetUid}
+                  onChange={(e) => setRoleForm((p) => ({ ...p, targetUid: e.target.value }))}
+                  placeholder="Paste UID or pick a user on the right"
+                  className="w-full rounded-xl border border-[#EFE6D5] bg-[#FFF8EE]/60 px-3 py-2 font-mono text-xs min-h-[42px]"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="role-name" className="block text-xs font-bold mb-1">
+                  Display Name (optional)
+                </label>
+                <input
+                  id="role-name"
+                  maxLength={80}
+                  value={roleForm.displayName}
+                  onChange={(e) => setRoleForm((p) => ({ ...p, displayName: e.target.value }))}
+                  placeholder="e.g., Nimali Silva"
+                  className="w-full rounded-xl border border-[#EFE6D5] bg-[#FFF8EE]/60 px-3 py-2 text-sm min-h-[42px]"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="role-select" className="block text-xs font-bold mb-1">
+                  Assigned Role
+                </label>
+                <select
+                  id="role-select"
+                  value={roleForm.role}
+                  onChange={(e) =>
+                    setRoleForm((p) => ({ ...p, role: e.target.value as AssignableRole }))
+                  }
+                  className="w-full rounded-xl border border-[#EFE6D5] bg-[#FFF8EE]/60 px-3 py-2 text-sm font-semibold min-h-[42px]"
+                >
+                  {ASSIGNABLE_ROLES.map((r) => (
+                    <option key={r} value={r}>
+                      {ROLE_LABELS[r]} ({r})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label htmlFor="role-note" className="block text-xs font-bold mb-1">
+                  Internal Note (optional)
+                </label>
+                <input
+                  id="role-note"
+                  maxLength={200}
+                  value={roleForm.note}
+                  onChange={(e) => setRoleForm((p) => ({ ...p, note: e.target.value }))}
+                  placeholder="e.g., Manages weekend sweets catalog"
+                  className="w-full rounded-xl border border-[#EFE6D5] bg-[#FFF8EE]/60 px-3 py-2 text-sm min-h-[42px]"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={busy}
+                className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#1B7A43] px-4 py-2.5 text-sm font-bold text-white hover:bg-[#156336] disabled:opacity-60 min-h-[44px]"
+              >
+                {busy && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
+                <span>Save Role Assignment</span>
+              </button>
+            </form>
+
+            <section className="lg:col-span-7 rounded-3xl border border-[#EFE6D5] bg-white p-5 space-y-3">
+              <h2 className="text-base font-bold text-[#1F2937]">
+                Registered Users &amp; Roles ({managedUsers.length})
+              </h2>
+              <p className="text-xs text-[#5C6573]">
+                User emails remain isolated inside owner-only subcollections. Only display names, UIDs, and roles are listed here.
+              </p>
+              {loading ? (
+                <div className="py-10 text-center text-xs text-[#5C6573]">Loading user roles...</div>
+              ) : managedUsers.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-[#EFE6D5] bg-[#FFF8EE]/40 p-8 text-center text-xs text-[#5C6573]">
+                  No registered user profiles yet. Users appear here once they create an account via Sign In.
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {managedUsers.map((row) => {
+                    const effective = row.assignedRole ?? row.profileRole;
+                    return (
+                      <article
+                        key={row.uid}
+                        className="rounded-2xl border border-[#EFE6D5] bg-[#FFF8EE]/40 p-3.5 flex flex-wrap items-center justify-between gap-3"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h3 className="text-sm font-bold text-[#1F2937]">{row.displayName}</h3>
+                            <span
+                              className={`rounded-md px-2 py-0.5 text-[10px] font-bold ${
+                                effective === 'editor'
+                                  ? 'bg-[#FFF7ED] text-[#C2410C] border border-[#FED7AA]'
+                                  : effective === 'admin'
+                                    ? 'bg-[#1B7A43] text-white'
+                                    : 'bg-[#ECFDF5] text-[#065F46]'
+                              }`}
+                            >
+                              {ROLE_LABELS[effective]}
+                            </span>
+                          </div>
+                          <p className="mt-0.5 font-mono text-[11px] text-[#5C6573] truncate">
+                            UID: {row.uid}
+                          </p>
+                          {row.note && (
+                            <p className="mt-0.5 text-[11px] text-[#4B5563]">Note: {row.note}</p>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setRoleForm({
+                              targetUid: row.uid,
+                              displayName: row.displayName,
+                              role: effective === 'editor' ? 'member' : 'editor',
+                              note: row.note || '',
+                            })
+                          }
+                          className="rounded-lg border border-[#1B7A43] bg-white px-3 py-1.5 text-xs font-bold text-[#1B7A43] hover:bg-[#1B7A43] hover:text-white transition"
+                        >
+                          Edit Role
+                        </button>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+
+        {/* TAB 6: Immutable Audit Logs */}
+        {activeTab === 'logs' && hasPermission('view:audit_logs') && (
           <section className="rounded-3xl border border-[#EFE6D5] bg-white p-5 space-y-3">
             <h2 className="text-base font-bold text-[#1F2937]">Admin Audit Logs ({auditLogs.length})</h2>
             <p className="text-xs text-[#5C6573]">
@@ -1092,8 +1320,8 @@ export function AdminPanel({ onBackToApp }: AdminPanelProps) {
           </section>
         )}
 
-        {/* TAB 6: Read-Only Health Check & Status */}
-        {tab === 'status' && (
+        {/* TAB 7: Read-Only Health Check & Status */}
+        {activeTab === 'status' && isAuthorizedAdmin && (
           <section className="rounded-3xl border border-[#EFE6D5] bg-white p-5 sm:p-6 space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>

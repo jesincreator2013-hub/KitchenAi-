@@ -1,4 +1,4 @@
-import {useEffect, useRef} from 'react';
+import {useEffect, useRef, useState} from 'react';
 
 const TURNSTILE_SCRIPT_SRC =
   'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
@@ -8,10 +8,11 @@ interface TurnstileRenderOptions {
   sitekey: string;
   theme?: 'light' | 'dark' | 'auto';
   size?: 'normal' | 'compact' | 'flexible';
+  retry?: 'auto' | 'never';
   action?: string;
   callback?: (token: string) => void;
   'expired-callback'?: () => void;
-  'error-callback'?: () => void;
+  'error-callback'?: (errorCode?: string | number) => boolean | void;
 }
 
 interface TurnstileGlobal {
@@ -145,12 +146,14 @@ export function TurnstileWidget({
   const widgetIdRef = useRef<string | null>(null);
   const callbacksRef = useRef({onVerify, onExpire, onError});
   const lastResetKeyRef = useRef<number>(resetKey);
+  const [widgetNotice, setWidgetNotice] = useState<string | null>(null);
 
   callbacksRef.current = {onVerify, onExpire, onError};
 
   useEffect(() => {
     if (!siteKey) return;
     let cancelled = false;
+    setWidgetNotice(null);
 
     void loadTurnstileScript().then((loaded) => {
       if (cancelled || !loaded || !containerRef.current || !window.turnstile) {
@@ -169,15 +172,21 @@ export function TurnstileWidget({
           sitekey: siteKey,
           theme: 'light',
           size: 'compact',
+          retry: 'never',
           ...(action ? {action} : {}),
           callback: (token: string) => {
+            setWidgetNotice(null);
             callbacksRef.current.onVerify(token);
           },
           'expired-callback': () => {
             callbacksRef.current.onExpire?.();
           },
-          'error-callback': () => {
+          'error-callback': (errorCode?: string | number) => {
+            if (String(errorCode || '').startsWith('110200')) {
+              setWidgetNotice('Cloudflare Turnstile is not allowlisted for this preview host yet.');
+            }
             callbacksRef.current.onError?.();
+            return true;
           },
         });
       } catch {
@@ -201,6 +210,7 @@ export function TurnstileWidget({
   useEffect(() => {
     if (!siteKey || resetKey === lastResetKeyRef.current) return;
     lastResetKeyRef.current = resetKey;
+    setWidgetNotice(null);
     if (widgetIdRef.current && window.turnstile) {
       try {
         window.turnstile.reset(widgetIdRef.current);
@@ -214,5 +224,12 @@ export function TurnstileWidget({
     return null;
   }
 
-  return <div ref={containerRef} className={className} />;
+  return (
+    <div className={className}>
+      <div ref={containerRef} />
+      {widgetNotice && (
+        <p className="mt-1 text-[11px] text-[#92400E]">{widgetNotice}</p>
+      )}
+    </div>
+  );
 }

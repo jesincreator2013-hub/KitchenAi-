@@ -70,10 +70,10 @@ export function SavedView({
           )}
           <div>
             <p className="text-sm font-bold text-[#1F2937]">
-              {isOnline ? 'Connected · Offline copy ready' : 'Offline Mode · Using cached library'}
+              Saved Recipes &amp; Planner
             </p>
             <p className="text-xs text-[#5C6573] tabular-nums">
-              {savedRecipes.length} saved · {verifiedRecords.length} verified · {cachedLangs.length} offline language packs
+              {savedRecipes.length} saved · {verifiedRecords.length} verified · {cachedLangs.length} languages ready
             </p>
           </div>
         </div>
@@ -166,7 +166,7 @@ export function SavedView({
           <div className="flex items-center gap-3 rounded-2xl bg-white p-5 text-sm text-[#5C6573] border border-[#EFE6D5]">
             <KitchenBot2D state="idle" size={52} reduceAnimations={reduceAnimations} className="shrink-0" />
             <p>
-              Tap the bookmark icon on any recipe to keep it handy here for offline stove access.
+              Tap the bookmark icon on any recipe to keep it handy here.
             </p>
           </div>
         ) : (

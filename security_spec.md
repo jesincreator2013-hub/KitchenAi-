@@ -23,10 +23,13 @@
 10. **Audit log tampering**: Admin `updateDoc('/auditLogs/log1', { summary: 'erased' })` -> DENIED (immutable log).
 11. **Oversized string / ID poisoning**: Document ID longer than 128 chars or containing spaces/slashes, or `message` > 1000 chars -> DENIED.
 12. **Client timestamp / author spoofing**: Admin `create` on `/catalogItems/x` with forged `createdAt` (`!= request.time`) or forged `updatedBy` (`!= request.auth.uid`) -> DENIED.
+13. **User self-escalation on Sign-Up**: Newly registered user attempting `setDoc('/users/myUid', { displayName: 'Me', role: 'admin', ... })` or `setDoc('/roles/myUid', { role: 'admin', ... })` -> DENIED (`incoming().role == 'member'` on `/users/{uid}` create; `/roles/{uid}` writes restricted strictly to `isAdmin()`).
+14. **Cross-user PII read**: Signed-in user A attempting `getDoc('/users/userB/private/profile')` or `list('/users')` -> DENIED.
+15. **Editor overreach**: Signed-in `editor` attempting to read `/orders` or `/inquiries` or write `/roles/{uid}` -> DENIED (`editor` is strictly scoped to `/catalogItems` create/update and `'catalogItem'` audit entries).
 
 ## 3. Red Team Audit Checks
 - **Shadow Update Test**: Every `create` uses `hasAll` + `hasOnly`; every `update` uses `incoming().diff(existing()).affectedKeys().hasOnly(...)` wrapped by `isValid[Entity](incoming())`.
 - **Email Spoofing Test**: `request.auth.token.email_verified == true` strictly precedes `request.auth.token.email == 'jesincreator2013@gmail.com'`.
-- **PII Blanket Test**: `/orders`, `/adminSettings`, `/auditLogs`, and `/inquiries` reads are restricted exclusively to `isAdmin()`.
-- **Query Trust Test**: No `allow list: if isSignedIn();` anywhere. Only `/catalogItems` (public non-PII catalog) allows public list; all other collections restrict `list` to `isAdmin()`.
+- **PII Blanket Test**: `/orders`, `/adminSettings`, `/auditLogs`, and `/inquiries` reads are restricted exclusively to `isAdmin()`. User `email` is isolated inside `/users/{uid}/private/profile` (owner or admin only) and omitted from `/users/{uid}`.
+- **Query Trust Test**: No `allow list: if isSignedIn();` anywhere. Only `/catalogItems` (`isPublished == true || isEditorOrAdmin()`) allows public list; `/users`, `/roles`, `/orders`, `/adminSettings`, `/auditLogs`, and `/inquiries` restrict `list` to `isAdmin()`.
 - **Value Poisoning Test**: Every `update` block begins with its `isValid[Entity](incoming())` helper enforcing type, enum, regex, and `.size()` limits on every field.

@@ -131,7 +131,6 @@ export function LanguageModal({
               ) : (
                 filtered.map((lang) => {
                   const isSelected = lang.code === selectedCode;
-                  const isOfflineReady = lang.prebundled || cachedCodes.has(lang.code);
                   return (
                     <button
                       key={lang.code}
@@ -161,12 +160,6 @@ export function LanguageModal({
                             <>
                               <span aria-hidden="true">·</span>
                               <span className="font-semibold text-[#B45309]">RTL</span>
-                            </>
-                          )}
-                          {isOfflineReady && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span className="font-semibold text-[#1B7A43]">Offline</span>
                             </>
                           )}
                         </div>

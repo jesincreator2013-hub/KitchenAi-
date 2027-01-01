@@ -27,6 +27,10 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
     // -------------------------------------------------------------------------
     // ADMIN AUTHORIZATION
     //
@@ -44,12 +48,22 @@ service cloud.firestore {
       return isSignedIn() && (
         request.auth.uid == 'ADMIN_UID_HERE' ||
         (
-          request.auth.token.email_verified == true &&
+          isVerifiedUser() &&
           request.auth.token.email is string &&
           request.auth.token.email.lower() == 'jesincreator2013@gmail.com'
         ) ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
+    }
+
+    function isEditor() {
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/roles/$(request.auth.uid))
+        && get(/databases/$(database)/documents/roles/$(request.auth.uid)).data.role == 'editor';
+    }
+
+    function isEditorOrAdmin() {
+      return isAdmin() || isEditor();
     }
 
     function isSafeImageUrl(url) {
@@ -128,12 +142,39 @@ service cloud.firestore {
           'action', 'targetType', 'targetId', 'summary', 'actorUid', 'actorEmail', 'createdAt'
         ])
         && data.action is string && data.action.size() >= 2 && data.action.size() <= 80
-        && data.targetType is string && data.targetType in ['catalogItem', 'order', 'inquiry', 'settings']
+        && data.targetType is string && data.targetType in ['catalogItem', 'order', 'inquiry', 'settings', 'role']
         && data.targetId is string && data.targetId.size() <= 128 && data.targetId.matches('^[a-zA-Z0-9_\\-]+$')
         && data.summary is string && data.summary.size() <= 240
         && data.actorUid is string && data.actorUid == request.auth.uid && isValidId(data.actorUid)
         && data.actorEmail is string && data.actorEmail.size() <= 120
         && data.createdAt is timestamp;
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['displayName', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['displayName', 'role', 'createdAt', 'updatedAt'])
+        && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 80
+        && data.role is string && data.role in ['member', 'editor', 'admin']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivate(data) {
+      return data.keys().hasAll(['email', 'savedRecipeIds', 'updatedAt'])
+        && data.keys().hasOnly(['email', 'savedRecipeIds', 'updatedAt'])
+        && data.email is string && data.email.size() <= 120
+        && data.savedRecipeIds is list && data.savedRecipeIds.size() <= 100
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserRoleRecord(data) {
+      return data.keys().hasAll(['role', 'displayName', 'note', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly(['role', 'displayName', 'note', 'updatedAt', 'updatedBy'])
+        && data.role is string && data.role in ['member', 'editor', 'admin']
+        && data.displayName is string && data.displayName.size() <= 80
+        && data.note is string && data.note.size() <= 200
+        && data.updatedAt is timestamp
+        && data.updatedBy is string && data.updatedBy == request.auth.uid && isValidId(data.updatedBy);
     }
 
     function isValidInquiryCreate(data) {
@@ -167,17 +208,82 @@ service cloud.firestore {
     }
 
     // -------------------------------------------------------------------------
-    // /catalogItems/{itemId} — Public catalog (published read: anyone; write: admin only)
+    // /users/{uid} — Non-PII user display profile (zero self-promotion allowed)
+    // -------------------------------------------------------------------------
+    match /users/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isSignedIn()
+        && request.auth.uid == uid
+        && isValidId(uid)
+        && isValidUserProfile(incoming())
+        && incoming().role == 'member'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(uid)
+        && isValidUserProfile(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            request.auth.uid == uid
+            && incoming().role == existing().role
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+          ) ||
+          (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(uid);
+
+      // Owner-isolated PII and saved recipe IDs
+      match /private/{docId} {
+        allow get: if isSignedIn() && isValidId(uid) && isValidId(docId) && (request.auth.uid == uid || isAdmin());
+        allow list: if false;
+        allow create: if isSignedIn()
+          && isValidId(uid)
+          && docId == 'profile'
+          && (request.auth.uid == uid || isAdmin())
+          && isValidUserPrivate(incoming())
+          && incoming().updatedAt == request.time;
+        allow update: if isSignedIn()
+          && isValidId(uid)
+          && docId == 'profile'
+          && (request.auth.uid == uid || isAdmin())
+          && isValidUserPrivate(incoming())
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'savedRecipeIds', 'updatedAt']);
+        allow delete: if isSignedIn() && isValidId(uid) && isValidId(docId) && (request.auth.uid == uid || isAdmin());
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // /roles/{uid} — Admin-only RBAC role assignments (owner read only)
+    // -------------------------------------------------------------------------
+    match /roles/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isAdmin()
+        && isValidId(uid)
+        && isValidUserRoleRecord(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(uid);
+    }
+
+    // -------------------------------------------------------------------------
+    // /catalogItems/{itemId} — Public catalog (published read: anyone; write: editor/admin)
     // -------------------------------------------------------------------------
     match /catalogItems/{itemId} {
-      allow get: if isValidId(itemId) && (existing().isPublished == true || isAdmin());
-      allow list: if existing().isPublished == true || isAdmin();
-      allow create: if isAdmin()
+      allow get: if isValidId(itemId) && (existing().isPublished == true || isEditorOrAdmin());
+      allow list: if existing().isPublished == true || isEditorOrAdmin();
+      allow create: if isEditorOrAdmin()
         && isValidId(itemId)
         && isValidCatalogItem(incoming())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update: if isAdmin()
+      allow update: if isEditorOrAdmin()
         && isValidId(itemId)
         && isValidCatalogItem(incoming())
         && incoming().createdAt == existing().createdAt
@@ -260,7 +366,10 @@ service cloud.firestore {
     match /auditLogs/{logId} {
       allow get: if isAdmin() && isValidId(logId);
       allow list: if isAdmin();
-      allow create: if isAdmin()
+      allow create: if (
+          isAdmin() ||
+          (isEditor() && incoming().targetType == 'catalogItem')
+        )
         && isValidId(logId)
         && isValidAuditLog(incoming())
         && incoming().createdAt == request.time;

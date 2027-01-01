@@ -8,10 +8,12 @@ import {
   Loader2,
   Lock,
   LogOut,
+  MailCheck,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
 } from 'lucide-react';
+import { ROLE_LABELS } from '../config/rbac';
 import { useAdminAuth } from '../context/AdminAuthContext';
 import { getFirebaseProjectInfo } from '../services/firebase';
 import {
@@ -34,11 +36,14 @@ export function AdminLoginPage({ onBackToApp }: AdminLoginPageProps) {
     authReady,
     user,
     checkingAdmin,
-    isAuthorizedAdmin,
+    isElevatedStaff,
+    role,
     adminAuthReason,
     authError,
     clearAuthError,
     signInAdmin,
+    signInWithGoogle,
+    sendVerificationEmail,
     signOutAdmin,
     recheckAdminStatus,
   } = useAdminAuth();
@@ -49,8 +54,11 @@ export function AdminLoginPage({ onBackToApp }: AdminLoginPageProps) {
   const [turnstileToken, setTurnstileToken] = useState('');
   const [turnstileResetKey, setTurnstileResetKey] = useState(0);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [verificationMsg, setVerificationMsg] = useState<string | null>(null);
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [googlePending, setGooglePending] = useState(false);
+  const [sendingVerification, setSendingVerification] = useState(false);
   const [copiedUid, setCopiedUid] = useState(false);
   const [rechecking, setRechecking] = useState(false);
   const formLoadedAtRef = useRef<number>(Date.now());
@@ -117,6 +125,35 @@ export function AdminLoginPage({ onBackToApp }: AdminLoginPageProps) {
     }
   };
 
+  const handleGoogleSignIn = async () => {
+    if (submitting || googlePending) return;
+    setLocalError(null);
+    clearAuthError();
+    const rate = checkSlidingWindowRateLimit('admin-google-login');
+    if (!rate.allowed) {
+      setLocalError(rate.message || 'Too many attempts right now. Please wait a moment and try again.');
+      return;
+    }
+    setGooglePending(true);
+    try {
+      await signInWithGoogle();
+    } finally {
+      setGooglePending(false);
+    }
+  };
+
+  const handleSendVerification = async () => {
+    if (sendingVerification) return;
+    setSendingVerification(true);
+    setVerificationMsg(null);
+    try {
+      const res = await sendVerificationEmail();
+      setVerificationMsg(res.message);
+    } finally {
+      setSendingVerification(false);
+    }
+  };
+
   const handleRecheck = async () => {
     if (rechecking) return;
     setRechecking(true);
@@ -143,8 +180,8 @@ export function AdminLoginPage({ onBackToApp }: AdminLoginPageProps) {
     );
   }
 
-  // Signed in, but NOT the authorized admin -> clear "Access denied" state
-  if (user && !isAuthorizedAdmin) {
+  // Signed in, but NOT an authorized staff role (admin or editor) -> clear "Access denied" state
+  if (user && !isElevatedStaff) {
     return (
       <div className="min-h-screen bg-[#FFF8EE] px-4 py-10 flex items-center justify-center">
         <div className="w-full max-w-lg rounded-3xl border border-[#FECACA] bg-white p-6 sm:p-8 shadow-xs space-y-5">
@@ -155,7 +192,7 @@ export function AdminLoginPage({ onBackToApp }: AdminLoginPageProps) {
             <div>
               <h1 className="font-display text-xl font-bold text-[#1F2937]">Access denied</h1>
               <p className="mt-1 text-sm text-[#4B5563]">
-                {adminAuthReason || 'This account is not authorized to access the admin area.'}
+                {adminAuthReason || 'This account is not authorized to access the staff/admin portal.'}
               </p>
             </div>
           </div>
@@ -165,6 +202,12 @@ export function AdminLoginPage({ onBackToApp }: AdminLoginPageProps) {
               <span className="font-semibold text-[#5C6573]">Signed in as</span>
               <span className="font-mono font-semibold text-[#1F2937] break-all">
                 {user.email || 'Unknown'}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-[#5C6573]">Current Role</span>
+              <span className="rounded-md bg-[#FFF8EE] border border-[#EFE6D5] px-2 py-0.5 font-bold text-[#1F2937]">
+                {ROLE_LABELS[role]}
               </span>
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -197,7 +240,27 @@ export function AdminLoginPage({ onBackToApp }: AdminLoginPageProps) {
             </div>
           </div>
 
+          {verificationMsg && (
+            <div
+              role="status"
+              className="rounded-2xl border border-[#A7F3D0] bg-[#ECFDF5] px-3.5 py-2.5 text-xs font-semibold text-[#065F46]"
+            >
+              {verificationMsg}
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center gap-2.5">
+            {!user.emailVerified && (
+              <button
+                type="button"
+                disabled={sendingVerification}
+                onClick={() => void handleSendVerification()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#B45309] px-4 py-2.5 text-xs font-bold text-white hover:bg-[#92400E] disabled:opacity-60 min-h-[42px]"
+              >
+                <MailCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{sendingVerification ? 'Sending...' : 'Send Verification Email'}</span>
+              </button>
+            )}
             <button
               type="button"
               disabled={rechecking}
@@ -247,15 +310,40 @@ export function AdminLoginPage({ onBackToApp }: AdminLoginPageProps) {
               <ShieldCheck className="h-6 w-6" aria-hidden="true" />
             </div>
             <div>
-              <h1 className="font-display text-xl font-bold text-[#1F2937]">Admin Login</h1>
+              <h1 className="font-display text-xl font-bold text-[#1F2937]">Staff &amp; Admin Login</h1>
               <p className="text-xs text-[#5C6573]">
-                Authorized store administrator access only.
+                Authorized Store Editors and Administrators only.
               </p>
             </div>
           </div>
 
           <div className="rounded-2xl border border-[#EFE6D5] bg-[#FFF8EE]/70 px-3.5 py-2.5 text-xs text-[#4B5563]">
-            Customers do <strong>not</strong> need to sign in to view recipes or order on WhatsApp.
+            Customers do <strong>not</strong> need to sign in to view recipes or contact the store.
+          </div>
+
+          <button
+            type="button"
+            disabled={submitting || googlePending}
+            onClick={() => void handleGoogleSignIn()}
+            className="w-full inline-flex items-center justify-center gap-2.5 rounded-xl border border-[#EFE6D5] bg-white px-4 py-2.5 text-sm font-bold text-[#1F2937] shadow-xs transition hover:border-[#1B7A43] hover:bg-[#FFF8EE]/60 disabled:opacity-60 min-h-[46px]"
+          >
+            {googlePending ? (
+              <Loader2 className="h-4 w-4 animate-spin text-[#1B7A43]" aria-hidden="true" />
+            ) : (
+              <svg className="h-4 w-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                <path fill="#4285F4" d="M23.745 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-8.97Z" />
+                <path fill="#34A853" d="M12 24c3.3 0 6.08-1.09 8.11-2.96l-3.88-3.05c-1.09.73-2.49 1.16-4.23 1.16-3.26 0-6.02-2.2-7-5.16H1.01v3.14C3.05 21.18 7.21 24 12 24Z" />
+                <path fill="#FBBC05" d="M5 13.99c-.25-.74-.39-1.54-.39-2.36 0-.82.14-1.62.39-2.36V6.13H1.01C.37 7.42 0 8.88 0 11.63s.37 4.21 1.01 5.5L5 13.99Z" />
+                <path fill="#EA4335" d="M12 4.75c1.79 0 3.4.62 4.67 1.82l3.5-3.5C18.07 1.19 15.3 0 12 0 7.21 0 3.05 2.82 1.01 6.87l3.99 3.14c.98-2.96 3.74-5.26 7-5.26Z" />
+              </svg>
+            )}
+            <span>{googlePending ? 'Opening Google Sign-In...' : 'Continue with Google'}</span>
+          </button>
+
+          <div className="flex items-center gap-3 text-[11px] font-semibold uppercase tracking-wide text-[#5C6573]">
+            <span className="h-px flex-1 bg-[#EFE6D5]" />
+            <span>or staff email sign-in</span>
+            <span className="h-px flex-1 bg-[#EFE6D5]" />
           </div>
 
           <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4" noValidate>

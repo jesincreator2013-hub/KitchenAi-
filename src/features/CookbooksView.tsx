@@ -235,7 +235,7 @@ export function CookbooksView({
             </button>
             <div>
               <h1 className="font-display text-xl sm:text-2xl font-bold text-[#1F2937]">
-                Cookbooks Library &amp; Offline Reader
+                Cookbooks Library &amp; Reader
               </h1>
               <p className="text-xs text-[#5C6573]">
                 Free public-domain classics, Open Library editions, and private local .txt, .md, .html, .epub, or .pdf uploads.
@@ -262,7 +262,7 @@ export function CookbooksView({
               ) : (
                 <Upload className="h-4 w-4" aria-hidden="true" />
               )}
-              <span>{uploading ? 'Importing Book...' : 'Upload Cookbook (Offline IndexedDB)'}</span>
+              <span>{uploading ? 'Importing Book...' : 'Upload Cookbook'}</span>
             </button>
           </div>
         </div>
@@ -329,9 +329,9 @@ export function CookbooksView({
       <section className="space-y-3">
         <div className="flex items-center justify-between">
           <div>
-            <h2 className="text-lg font-bold text-[#1F2937]">Offline Library &amp; Classic Starters</h2>
+            <h2 className="text-lg font-bold text-[#1F2937]">Classic Starters &amp; Uploaded Books</h2>
             <p className="text-xs text-[#5C6573]">
-              Instant chapter-by-chapter reading stored locally in IndexedDB — works with zero internet.
+              Chapter-by-chapter reading for starter classics and uploaded cookbooks.
             </p>
           </div>
           <span className="text-xs font-semibold text-[#5C6573] tabular-nums">
@@ -348,7 +348,7 @@ export function CookbooksView({
               <CookbookCover book={book} />
               <div className="flex flex-1 flex-col p-4">
                 <p className="text-xs text-[#5C6573]">
-                  {book.source === 'uploaded' ? 'Local Upload' : 'Offline Ready'} ·{' '}
+                  {book.source === 'uploaded' ? 'Uploaded Book' : 'Classic Starter'} ·{' '}
                   {book.chapters?.length ?? 1} chapters
                 </p>
                 <h3 className="mt-1 font-display text-base font-bold leading-snug text-[#1F2937]">
@@ -362,7 +362,7 @@ export function CookbooksView({
                     className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-[#1B7A43] px-3 py-2 text-xs font-bold text-white min-h-[40px]"
                   >
                     <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Read Offline</span>
+                    <span>Read Book</span>
                   </button>
                   {book.source !== 'starter' && (
                     <button
@@ -405,7 +405,7 @@ export function CookbooksView({
 
         {!isOnline ? (
           <p className="rounded-2xl border border-[#EFE6D5] bg-white p-5 text-xs text-[#5C6573]">
-            Offline right now — use your Offline Library &amp; Classic Starters above.
+            Unable to reach public catalogs right now. Please check your internet connection.
           </p>
         ) : gutendexError ? (
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#FDE68A] bg-[#FFFBEB] p-4 text-xs text-[#92400E]">

@@ -56,7 +56,7 @@ export type OrderStatus = (typeof ORDER_STATUSES)[number];
 export const INQUIRY_STATUSES = ['new', 'reviewed', 'resolved'] as const;
 export type InquiryStatus = (typeof INQUIRY_STATUSES)[number];
 
-export type AuditTargetType = 'catalogItem' | 'order' | 'inquiry' | 'settings';
+export type AuditTargetType = 'catalogItem' | 'order' | 'inquiry' | 'settings' | 'role';
 
 export interface CatalogItemInput {
   title: string;
