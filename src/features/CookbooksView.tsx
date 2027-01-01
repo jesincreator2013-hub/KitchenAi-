@@ -20,6 +20,7 @@ import {
   STARTER_COOKBOOKS,
 } from '../services/cookbookService';
 import type {CookbookItem, VoiceSettings} from '../types/kitchen';
+import {useDebouncedValue} from '../hooks/useDebouncedValue';
 
 interface CookbooksViewProps {
   isOnline: boolean;
@@ -45,15 +46,19 @@ function CookbookCover({book}: {book: CookbookItem}) {
       <img
         src={book.coverUrl}
         alt={`${book.title} cover`}
+        width={640}
+        height={480}
+        loading="lazy"
+        decoding="async"
         referrerPolicy="no-referrer"
         onError={() => setImgFailed(true)}
-        className="h-44 w-full object-cover bg-[#F7EFE1]"
+        className="aspect-[4/3] w-full object-cover bg-[#F7EFE1]"
       />
     );
   }
 
   return (
-    <div className="flex h-44 w-full flex-col justify-between bg-gradient-to-br from-[#F7EFE1] via-[#EFE3CC] to-[#E5D3B3] p-4 text-[#1F2937]">
+    <div className="flex aspect-[4/3] w-full flex-col justify-between bg-gradient-to-br from-[#F7EFE1] via-[#EFE3CC] to-[#E5D3B3] p-4 text-[#1F2937]">
       <span className="text-[10px] font-bold uppercase tracking-widest text-[#78350F]">
         {book.source === 'uploaded'
           ? 'Local File'
@@ -82,6 +87,7 @@ export function CookbooksView({
 }: CookbooksViewProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [query, setQuery] = useState('');
+  const debouncedQuery = useDebouncedValue(query, 280);
   const [activeTopic, setActiveTopic] = useState('');
   const [offlineBooks, setOfflineBooks] = useState<CookbookItem[]>([]);
   const [gutendexBooks, setGutendexBooks] = useState<CookbookItem[]>([]);
@@ -185,7 +191,7 @@ export function CookbooksView({
   };
 
   const combinedOffline = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = debouncedQuery.trim().toLowerCase();
     const map = new Map<string, CookbookItem>();
     for (const b of STARTER_COOKBOOKS) map.set(b.id, b);
     for (const b of offlineBooks) map.set(b.id, b);
@@ -197,7 +203,7 @@ export function CookbooksView({
         b.author.toLowerCase().includes(q) ||
         (b.description || '').toLowerCase().includes(q)
     );
-  }, [offlineBooks, query]);
+  }, [offlineBooks, debouncedQuery]);
 
   return (
     <div className="space-y-7">

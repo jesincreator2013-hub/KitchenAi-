@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import {
   ArrowLeft,
   Check,
@@ -14,6 +14,16 @@ import {
 } from 'lucide-react';
 import { useAdminAuth } from '../context/AdminAuthContext';
 import { getFirebaseProjectInfo } from '../services/firebase';
+import {
+  checkBotProtection,
+  checkSlidingWindowRateLimit,
+  isValidEmail,
+  trimText,
+} from '../utils/formSecurity';
+import {
+  TurnstileWidget,
+  verifyClientTurnstileToken,
+} from '../components/TurnstileWidget';
 
 interface AdminLoginPageProps {
   onBackToApp: () => void;
@@ -35,19 +45,62 @@ export function AdminLoginPage({ onBackToApp }: AdminLoginPageProps) {
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [honeypot, setHoneypot] = useState('');
+  const [turnstileToken, setTurnstileToken] = useState('');
+  const [turnstileResetKey, setTurnstileResetKey] = useState(0);
+  const [localError, setLocalError] = useState<string | null>(null);
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [copiedUid, setCopiedUid] = useState(false);
   const [rechecking, setRechecking] = useState(false);
+  const formLoadedAtRef = useRef<number>(Date.now());
 
   const projectInfo = getFirebaseProjectInfo();
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (submitting) return;
+    setLocalError(null);
+
+    const botCheck = checkBotProtection({
+      honeypotValue: honeypot,
+      formLoadedAtMs: formLoadedAtRef.current,
+    });
+    if (!botCheck.allowed) {
+      if (botCheck.blockedSilently) return;
+      setLocalError(botCheck.message || 'Please wait a moment before submitting the form.');
+      return;
+    }
+
+    const cleanEmail = trimText(email, 120);
+    if (!isValidEmail(cleanEmail)) {
+      setLocalError('Please enter a valid admin email address.');
+      return;
+    }
+    if (password.length < 6) {
+      setLocalError('Password must be at least 6 characters.');
+      return;
+    }
+
+    const rate = checkSlidingWindowRateLimit('admin-login');
+    if (!rate.allowed) {
+      setLocalError(rate.message || 'Too many attempts right now. Please wait a moment and try again.');
+      return;
+    }
+
     setSubmitting(true);
     try {
-      await signInAdmin(email, password);
+      const turnstileCheck = await verifyClientTurnstileToken(turnstileToken, 'admin-login');
+      if (!turnstileCheck.ok) {
+        setLocalError(turnstileCheck.message || 'Security check failed. Please try again.');
+        setTurnstileToken('');
+        setTurnstileResetKey((prev) => prev + 1);
+        return;
+      }
+
+      await signInAdmin(cleanEmail, password);
+      setTurnstileToken('');
+      setTurnstileResetKey((prev) => prev + 1);
     } finally {
       setSubmitting(false);
     }
@@ -206,6 +259,16 @@ export function AdminLoginPage({ onBackToApp }: AdminLoginPageProps) {
           </div>
 
           <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4" noValidate>
+            <input
+              type="text"
+              name="website"
+              value={honeypot}
+              onChange={(e) => setHoneypot(e.target.value)}
+              tabIndex={-1}
+              autoComplete="off"
+              aria-hidden="true"
+              className="pointer-events-none fixed -left-[9999px] h-0 w-0 opacity-0"
+            />
             <div>
               <label htmlFor="admin-email" className="block text-xs font-bold text-[#1F2937] mb-1.5">
                 Admin Email
@@ -214,10 +277,12 @@ export function AdminLoginPage({ onBackToApp }: AdminLoginPageProps) {
                 id="admin-email"
                 type="email"
                 autoComplete="email"
+                maxLength={120}
                 required
                 value={email}
                 onChange={(e) => {
                   setEmail(e.target.value);
+                  if (localError) setLocalError(null);
                   if (authError) clearAuthError();
                 }}
                 placeholder="admin@yourdomain.com"
@@ -238,6 +303,7 @@ export function AdminLoginPage({ onBackToApp }: AdminLoginPageProps) {
                   value={password}
                   onChange={(e) => {
                     setPassword(e.target.value);
+                    if (localError) setLocalError(null);
                     if (authError) clearAuthError();
                   }}
                   placeholder="Enter admin password"
@@ -254,14 +320,23 @@ export function AdminLoginPage({ onBackToApp }: AdminLoginPageProps) {
               </div>
             </div>
 
-            {authError && (
+            {(localError || authError) && (
               <div
                 role="alert"
                 className="rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-3.5 py-2.5 text-xs font-semibold text-[#B91C1C]"
               >
-                {authError}
+                {localError || authError}
               </div>
             )}
+
+            <TurnstileWidget
+              action="admin-login"
+              resetKey={turnstileResetKey}
+              onVerify={(token) => setTurnstileToken(token)}
+              onExpire={() => setTurnstileToken('')}
+              onError={() => setTurnstileToken('')}
+              className="pt-1"
+            />
 
             <button
               type="submit"

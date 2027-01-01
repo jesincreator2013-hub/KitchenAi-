@@ -233,6 +233,28 @@ service cloud.firestore {
     }
 
     // -------------------------------------------------------------------------
+    // /publicStore/{docId} — Public non-PII announcement banner (no phone numbers)
+    // -------------------------------------------------------------------------
+    function isValidPublicStore(data) {
+      return data.keys().hasAll(['storeName', 'announcement', 'updatedAt', 'updatedBy'])
+        && data.keys().hasOnly(['storeName', 'announcement', 'updatedAt', 'updatedBy'])
+        && data.storeName is string && data.storeName.size() >= 1 && data.storeName.size() <= 100
+        && data.announcement is string && data.announcement.size() <= 300
+        && data.updatedAt is timestamp
+        && data.updatedBy is string && data.updatedBy == request.auth.uid && isValidId(data.updatedBy);
+    }
+
+    match /publicStore/{docId} {
+      allow get: if isValidId(docId);
+      allow list: if false;
+      allow create, update: if isAdmin()
+        && isValidId(docId)
+        && isValidPublicStore(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(docId);
+    }
+
+    // -------------------------------------------------------------------------
     // /auditLogs/{logId} — Admin-only immutable audit log
     // -------------------------------------------------------------------------
     match /auditLogs/{logId} {

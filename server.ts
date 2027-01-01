@@ -36,6 +36,14 @@ import {
   runScaleAndPriceTool,
   runSearchRecipesTool,
 } from './mcp/kitchenai-mcp-server.ts';
+import {
+  checkBotProtection,
+  checkSlidingWindowRateLimit,
+  isValidHttpUrl,
+  toSafeErrorMessage,
+  trimText,
+} from './src/utils/formSecurity.ts';
+import {TURNSTILE_FAILED_MESSAGE, verifyTurnstileToken} from './server/turnstile.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -161,7 +169,109 @@ function logRouteError(route: string, formatted: FormattedApiError): void {
 }
 
 const app = express();
+app.disable('x-powered-by');
+
+// Standard HTTP security headers.
+// Note: X-Frame-Options and restrictive frame-ancestors CSP are intentionally omitted
+// so the preview environment iframe can embed the app.
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'geolocation=(self), microphone=(self), camera=(self)');
+  next();
+});
+
 app.use(express.json({limit: '4mb'}));
+
+const serverRateLimitStore = new Map<string, number[]>();
+
+function getClientIp(req: express.Request): string {
+  const forwarded = req.headers['x-forwarded-for'];
+  const first = Array.isArray(forwarded)
+    ? forwarded[0]
+    : typeof forwarded === 'string'
+      ? forwarded.split(',')[0]
+      : '';
+  return (first || req.ip || req.socket?.remoteAddress || 'unknown').trim().slice(0, 80);
+}
+
+function publicSubmissionGuard(scope: string): express.RequestHandler {
+  return async (req, res, next) => {
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const honeypot =
+      typeof body.website === 'string'
+        ? body.website
+        : typeof body._hp === 'string'
+          ? body._hp
+          : '';
+    const formLoadedAtMs =
+      typeof body.formLoadedAt === 'number' && Number.isFinite(body.formLoadedAt)
+        ? body.formLoadedAt
+        : null;
+
+    const botCheck = checkBotProtection({
+      honeypotValue: honeypot,
+      formLoadedAtMs,
+    });
+    if (!botCheck.allowed) {
+      if (botCheck.blockedSilently) {
+        res.json({ok: true});
+        return;
+      }
+      res.status(400).json({ok: false, error: botCheck.message || 'Please wait a moment before submitting.'});
+      return;
+    }
+
+    const clientIp = getClientIp(req);
+    const rateKey = `${scope}:${clientIp}`;
+    const rate = checkSlidingWindowRateLimit(rateKey, {store: serverRateLimitStore});
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSeconds));
+      res.status(429).json({ok: false, error: rate.message || 'Too many submissions right now. Please wait a moment and try again.'});
+      return;
+    }
+
+    const turnstile = await verifyTurnstileToken({
+      token: body.turnstileToken,
+      remoteIp: clientIp,
+    });
+    if (!turnstile.ok) {
+      res.status(403).json({ok: false, error: turnstile.message || TURNSTILE_FAILED_MESSAGE});
+      return;
+    }
+
+    next();
+  };
+}
+
+// Standalone Turnstile verification endpoint for client-direct Firebase forms
+// (Store inquiry form, Admin login, etc.). Skips gracefully when TURNSTILE_SECRET_KEY is unset.
+app.post('/api/security/verify-turnstile', async (req, res) => {
+  const clientIp = getClientIp(req);
+  const rate = checkSlidingWindowRateLimit(`turnstile-verify:${clientIp}`, {
+    store: serverRateLimitStore,
+  });
+  if (!rate.allowed) {
+    res.setHeader('Retry-After', String(rate.retryAfterSeconds));
+    res.status(429).json({
+      ok: false,
+      error: rate.message || 'Too many submissions right now. Please wait a moment and try again.',
+    });
+    return;
+  }
+
+  const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+  const result = await verifyTurnstileToken({
+    token: body.turnstileToken,
+    remoteIp: clientIp,
+  });
+  if (!result.ok) {
+    res.status(403).json({ok: false, error: result.message || TURNSTILE_FAILED_MESSAGE});
+    return;
+  }
+
+  res.json({ok: true, skipped: result.skipped});
+});
 
 // Health endpoint — reports built-in SQLite status, web lookup status, and boolean secret flags ONLY
 app.get('/api/health', (_req, res) => {
@@ -169,6 +279,9 @@ app.get('/api/health', (_req, res) => {
   const webLookup = getWebSearchStatus();
   res.json({
     ok: true,
+    appLoaded: true,
+    online: true,
+    timestamp: new Date().toISOString(),
     service: 'kitchenai',
     db: {
       engine: db.engine,
@@ -234,29 +347,44 @@ app.get('/api/recipes/:id', (req, res) => {
   res.json({engine: 'sqlite', recipe});
 });
 
-app.post('/api/recipes/save', (req, res) => {
+app.post('/api/recipes/save', publicSubmissionGuard('recipe-save'), (req, res) => {
   const body = req.body ?? {};
-  const id = String(body.id || `recipe-${Date.now()}`).trim().slice(0, 140);
-  const title = String(body.title || '').trim().slice(0, 180);
+  const id = trimText(body.id || `recipe-${Date.now()}`, 140);
+  const title = trimText(body.title || '', 180);
   const ingredients = Array.isArray(body.ingredients) ? body.ingredients : [];
   const steps = Array.isArray(body.steps) ? body.steps : [];
+  const rawCookMinutes = body.cookMinutes === undefined ? 25 : Number(body.cookMinutes);
+  const rawServings = body.servings === undefined ? 2 : Number(body.servings);
+  const sourceUrl = trimText(body.sourceUrl || '', 500);
 
-  if (!title || ingredients.length === 0 || steps.length === 0) {
-    res.status(400).json({error: 'Recipe requires title, measured ingredients, and steps.'});
+  if (title.length < 2 || ingredients.length === 0 || steps.length === 0) {
+    res.status(400).json({error: 'Recipe requires a title, measured ingredients, and steps.'});
+    return;
+  }
+  if (!Number.isFinite(rawCookMinutes) || rawCookMinutes < 0 || rawCookMinutes > 1440) {
+    res.status(400).json({error: 'Cook time must be a valid non-negative number of minutes.'});
+    return;
+  }
+  if (!Number.isFinite(rawServings) || rawServings < 1 || rawServings > 100) {
+    res.status(400).json({error: 'Servings must be between 1 and 100.'});
+    return;
+  }
+  if (!isValidHttpUrl(sourceUrl, true)) {
+    res.status(400).json({error: 'Source link must start with http:// or https://.'});
     return;
   }
 
   const result = saveRecipeToDb({
     id,
     title,
-    continent: String(body.continent || 'Global'),
-    cuisine: String(body.cuisine || 'Fusion'),
-    cookMinutes: Number(body.cookMinutes || 25),
-    servings: Number(body.servings || 2),
+    continent: trimText(body.continent || 'Global', 60),
+    cuisine: trimText(body.cuisine || 'Fusion', 60),
+    cookMinutes: Math.round(rawCookMinutes),
+    servings: Math.round(rawServings),
     ingredients,
     steps,
-    source: String(body.source || 'ai-adapted'),
-    sourceUrl: String(body.sourceUrl || ''),
+    source: trimText(body.source || 'ai-adapted', 40),
+    sourceUrl,
   });
   res.json(result);
 });
@@ -265,10 +393,10 @@ app.get('/api/saved', (_req, res) => {
   res.json({saved: getSavedRecipesFromDb()});
 });
 
-app.post('/api/saved', (req, res) => {
+app.post('/api/saved', publicSubmissionGuard('saved-recipe'), (req, res) => {
   const body = req.body ?? {};
-  const recipeId = String(body.recipeId || '').trim().slice(0, 140);
-  const title = String(body.title || '').trim().slice(0, 180);
+  const recipeId = trimText(body.recipeId || '', 140);
+  const title = trimText(body.title || '', 180);
   if (!recipeId) {
     res.status(400).json({error: 'Missing recipeId'});
     return;
@@ -277,7 +405,7 @@ app.post('/api/saved', (req, res) => {
     recipeId,
     title: title || recipeId,
     confirmedTasty: Boolean(body.confirmedTasty),
-    notes: String(body.notes || ''),
+    notes: trimText(body.notes || '', 600),
     remove: Boolean(body.remove),
   });
   res.json(out);
@@ -287,7 +415,7 @@ app.get('/api/course-progress', (_req, res) => {
   res.json({progress: getCourseProgressFromDb()});
 });
 
-app.post('/api/course-progress', (req, res) => {
+app.post('/api/course-progress', publicSubmissionGuard('course-progress'), (req, res) => {
   const day = Number(req.body?.day);
   const completed = req.body?.completed !== false;
   if (!Number.isFinite(day) || day < 1 || day > 30) {
@@ -416,12 +544,16 @@ app.get('/api/recipe-image', async (req, res) => {
 });
 
 // Report a wrong or inaccurate recipe into SQLite recipe_reports
-app.post('/api/recipes/report', (req, res) => {
-  const recipeId = String(req.body?.recipeId || '').trim().slice(0, 120);
-  const title = String(req.body?.title || '').trim().slice(0, 160);
-  const reason = String(req.body?.reason || 'Inaccurate ingredients or steps').trim().slice(0, 500);
-  if (!recipeId || !title) {
-    res.status(400).json({ok: false, error: 'Missing recipeId or title'});
+app.post('/api/recipes/report', publicSubmissionGuard('recipe-report'), (req, res) => {
+  const recipeId = trimText(req.body?.recipeId || '', 120);
+  const title = trimText(req.body?.title || '', 160);
+  const reason = trimText(req.body?.reason || 'Inaccurate ingredients or steps', 500);
+  if (!recipeId || title.length < 2) {
+    res.status(400).json({ok: false, error: 'Please include a valid recipe title before reporting.'});
+    return;
+  }
+  if (reason.length < 5) {
+    res.status(400).json({ok: false, error: 'Please enter a short reason (at least 5 characters).'});
     return;
   }
   const saved = saveRecipeReportToDb({recipeId, title, reason});
@@ -1693,6 +1825,8 @@ function getConfiguredFlags() {
     CLOUDFLARE_AI_URL: Boolean(process.env.CLOUDFLARE_AI_URL?.trim()),
     NVIDIA_NIM_API_KEY: Boolean(process.env.NVIDIA_NIM_API_KEY?.trim()),
     QWEN_CLOUD_URL: Boolean(process.env.QWEN_CLOUD_URL?.trim()),
+    TURNSTILE_SECRET_KEY: Boolean(process.env.TURNSTILE_SECRET_KEY?.trim()),
+    ADMIN_VERIFY_TOKEN: Boolean(process.env.ADMIN_VERIFY_TOKEN?.trim()),
   };
 }
 
@@ -2994,6 +3128,32 @@ app.get('/api/cookbooks/fetch', async (req, res) => {
   } finally {
     clearTimeout(timer);
   }
+});
+
+// Safe JSON error handler for malformed requests or unexpected API errors (no stack traces)
+app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (res.headersSent) {
+    next(err);
+    return;
+  }
+  const errObj = err as {type?: string; status?: number; statusCode?: number};
+  const status =
+    errObj?.type === 'entity.parse.failed'
+      ? 400
+      : typeof errObj?.status === 'number' && errObj.status >= 400 && errObj.status < 600
+        ? errObj.status
+        : typeof errObj?.statusCode === 'number' && errObj.statusCode >= 400 && errObj.statusCode < 600
+          ? errObj.statusCode
+          : 500;
+  const fallback =
+    status === 400
+      ? 'Invalid request format. Please check your input and try again.'
+      : 'Something went wrong. Please try again.';
+  if (req.path.startsWith('/api/')) {
+    res.status(status).json({ok: false, error: status === 400 ? fallback : toSafeErrorMessage(err, fallback)});
+    return;
+  }
+  next(err);
 });
 
 // Mount Vite middleware in dev or static dist in production

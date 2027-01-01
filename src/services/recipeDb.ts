@@ -5,6 +5,7 @@ import { VERIFIED_SWEETS } from '../data/verifiedSweets';
 import type { Recipe } from '../types/kitchen';
 import { FAST_LOOKUP_TIMEOUT_MS } from '../utils/safeFetch';
 import { hasIndexedDB, safeFetchJson } from '../utils/safeStorage';
+import { checkSlidingWindowRateLimit, trimText } from '../utils/formSecurity';
 
 export type RecipeSearchSource = 'sqlite' | 'indexeddb' | 'local';
 
@@ -510,13 +511,25 @@ export async function reportWrongRecipe(payload: {
   recipeId: string;
   title: string;
   reason: string;
+  website?: string;
+  formLoadedAt?: number;
 }): Promise<boolean> {
+  const rate = checkSlidingWindowRateLimit('report-recipe');
+  if (!rate.allowed) return false;
+  const cleaned = {
+    recipeId: trimText(payload.recipeId, 120),
+    title: trimText(payload.title, 160),
+    reason: trimText(payload.reason || 'Inaccurate ingredients or steps', 500),
+    ...(payload.website ? { website: payload.website } : {}),
+    ...(typeof payload.formLoadedAt === 'number' ? { formLoadedAt: payload.formLoadedAt } : {}),
+  };
+  if (!cleaned.recipeId || cleaned.title.length < 2) return false;
   const result = await safeFetchJson<{ ok?: boolean }>(
     '/api/recipes/report',
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(cleaned),
     },
     FAST_LOOKUP_TIMEOUT_MS
   );

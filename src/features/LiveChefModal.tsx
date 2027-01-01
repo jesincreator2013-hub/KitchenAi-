@@ -315,7 +315,15 @@ export function LiveChefModal({
             {cameraState === 'live' && !uploadedPreview ? (
               <video ref={videoRef} playsInline muted className="h-full w-full object-cover" />
             ) : uploadedPreview ? (
-              <img src={uploadedPreview} alt="Uploaded kitchen snapshot" className="h-full w-full object-cover" />
+              <img
+                src={uploadedPreview}
+                alt="Uploaded kitchen snapshot"
+                width={640}
+                height={480}
+                loading="lazy"
+                decoding="async"
+                className="h-full w-full object-cover"
+              />
             ) : (
               <div className="flex flex-col items-center justify-center gap-2 p-6 text-center text-white">
                 <KitchenBot2D

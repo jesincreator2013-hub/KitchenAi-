@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import {
+  Activity,
   ArrowLeft,
   ClipboardList,
   History,
@@ -47,8 +48,21 @@ import {
   type OrderDoc,
 } from '../services/adminFirestore';
 import { AdminLoginPage } from './AdminLoginPage';
+import { toSafeErrorMessage } from '../utils/formSecurity';
+import { isTurnstileConfigured } from '../components/TurnstileWidget';
 
-type AdminTab = 'catalog' | 'orders' | 'inquiries' | 'settings' | 'logs';
+type AdminTab = 'catalog' | 'orders' | 'inquiries' | 'settings' | 'logs' | 'status';
+
+interface HealthCheckSnapshot {
+  appLoaded: boolean;
+  online: boolean;
+  checkedAt: string;
+  serverTimestamp: string | null;
+  backendReachable: boolean;
+  dbStatus: string;
+  recipeCount: number | null;
+  configured: Record<string, boolean>;
+}
 
 interface AdminPanelProps {
   onBackToApp: () => void;
@@ -82,18 +96,17 @@ const EMPTY_SETTINGS_FORM: AdminSettingsInput = {
 
 function formatFriendlyError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
-  try {
-    const parsed = JSON.parse(raw) as { error?: string; operationType?: string; path?: string };
-    if (parsed?.error) {
-      if (/permission|insufficient/i.test(parsed.error)) {
-        return `Permission denied on ${parsed.path || 'Firestore'}. Ensure your real Admin UID is pasted in firestore.rules and published.`;
+  if (raw.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw) as { error?: string; path?: string };
+      if (parsed?.error && /permission|insufficient/i.test(parsed.error)) {
+        return `Permission denied on ${parsed.path || 'the database'}. Ensure your real Admin UID is pasted in firestore.rules and published.`;
       }
-      return parsed.error;
+    } catch {
+      // fall through to safe generic formatting
     }
-  } catch {
-    // Plain error message
   }
-  return raw.length > 180 ? `${raw.slice(0, 177)}...` : raw;
+  return toSafeErrorMessage(err, 'Something went wrong. Please try again.');
 }
 
 function formatTimestamp(ts?: { toDate?: () => Date } | null): string {
@@ -128,6 +141,7 @@ export function AdminPanel({ onBackToApp }: AdminPanelProps) {
 
   const [settingsForm, setSettingsForm] = useState<AdminSettingsInput>(EMPTY_SETTINGS_FORM);
   const [inquiryNotesDraft, setInquiryNotesDraft] = useState<Record<string, string>>({});
+  const [healthStatus, setHealthStatus] = useState<HealthCheckSnapshot | null>(null);
 
   const showNotice = (msg: string) => {
     setErrorMsg(null);
@@ -162,6 +176,51 @@ export function AdminPanel({ onBackToApp }: AdminPanelProps) {
           }
         } else if (targetTab === 'logs') {
           setAuditLogs(await listAuditLogsAdmin());
+        } else if (targetTab === 'status') {
+          const online = typeof navigator !== 'undefined' ? navigator.onLine : true;
+          const checkedAt = new Date().toISOString();
+          try {
+            const res = await fetch('/api/health', { cache: 'no-store' });
+            if (!res.ok) {
+              throw new Error('Health endpoint unavailable');
+            }
+            const data = (await res.json()) as {
+              ok?: boolean;
+              timestamp?: string;
+              db?: { status?: string; recipeCount?: number };
+              configured?: Record<string, unknown>;
+            };
+            const safeFlags: Record<string, boolean> = {};
+            if (data.configured && typeof data.configured === 'object') {
+              for (const [k, v] of Object.entries(data.configured)) {
+                safeFlags[k] = Boolean(v);
+              }
+            }
+            safeFlags.VITE_TURNSTILE_SITE_KEY = isTurnstileConfigured();
+            setHealthStatus({
+              appLoaded: true,
+              online,
+              checkedAt,
+              serverTimestamp: typeof data.timestamp === 'string' ? data.timestamp : null,
+              backendReachable: Boolean(data.ok),
+              dbStatus: data.db?.status || 'unknown',
+              recipeCount: typeof data.db?.recipeCount === 'number' ? data.db.recipeCount : null,
+              configured: safeFlags,
+            });
+          } catch {
+            setHealthStatus({
+              appLoaded: true,
+              online,
+              checkedAt,
+              serverTimestamp: null,
+              backendReachable: false,
+              dbStatus: 'unreachable',
+              recipeCount: null,
+              configured: {
+                VITE_TURNSTILE_SITE_KEY: isTurnstileConfigured(),
+              },
+            });
+          }
         }
       } catch (err) {
         setErrorMsg(formatFriendlyError(err));
@@ -340,6 +399,7 @@ export function AdminPanel({ onBackToApp }: AdminPanelProps) {
     { id: 'inquiries', label: 'Inquiries', icon: MessageSquare },
     { id: 'settings', label: 'Store Settings', icon: Settings },
     { id: 'logs', label: 'Audit Logs', icon: History },
+    { id: 'status', label: 'Status', icon: Activity },
   ];
 
   return (
@@ -1029,6 +1089,94 @@ export function AdminPanel({ onBackToApp }: AdminPanelProps) {
                 ))}
               </div>
             )}
+          </section>
+        )}
+
+        {/* TAB 6: Read-Only Health Check & Status */}
+        {tab === 'status' && (
+          <section className="rounded-3xl border border-[#EFE6D5] bg-white p-5 sm:p-6 space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-bold text-[#1F2937]">System Status &amp; Health Check</h2>
+                <p className="text-xs text-[#5C6573]">
+                  Read-only check from <code className="font-mono">/api/health</code>. Shows boolean flags only — secret values are never displayed.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() => void loadTabData('status')}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#1B7A43] px-4 py-2 text-xs font-bold text-white hover:bg-[#156336] disabled:opacity-60 min-h-[38px]"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
+                <span>Re-check Status</span>
+              </button>
+            </div>
+
+            {loading && !healthStatus ? (
+              <div className="py-10 text-center text-xs text-[#5C6573]">Checking app status...</div>
+            ) : healthStatus ? (
+              <div className="space-y-4">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                  <div className="rounded-2xl border border-[#EFE6D5] bg-[#FFF8EE]/50 p-4">
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-[#5C6573]">App Loaded</p>
+                    <p className="mt-1 text-sm font-bold text-[#15803D]">
+                      {healthStatus.appLoaded ? 'Yes — Running' : 'No'}
+                    </p>
+                  </div>
+                  <div className="rounded-2xl border border-[#EFE6D5] bg-[#FFF8EE]/50 p-4">
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-[#5C6573]">Connection</p>
+                    <p className={`mt-1 text-sm font-bold ${healthStatus.online ? 'text-[#15803D]' : 'text-[#B45309]'}`}>
+                      {healthStatus.online ? 'Online' : 'Offline'}
+                    </p>
+                  </div>
+                  <div className="rounded-2xl border border-[#EFE6D5] bg-[#FFF8EE]/50 p-4">
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-[#5C6573]">Backend /api/health</p>
+                    <p className={`mt-1 text-sm font-bold ${healthStatus.backendReachable ? 'text-[#15803D]' : 'text-[#B91C1C]'}`}>
+                      {healthStatus.backendReachable
+                        ? `Ready (${healthStatus.dbStatus}${healthStatus.recipeCount !== null ? ` · ${healthStatus.recipeCount} recipes` : ''})`
+                        : 'Unreachable'}
+                    </p>
+                  </div>
+                  <div className="rounded-2xl border border-[#EFE6D5] bg-[#FFF8EE]/50 p-4">
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-[#5C6573]">Last Checked</p>
+                    <p className="mt-1 text-xs font-mono font-semibold text-[#1F2937] break-all">
+                      {healthStatus.serverTimestamp || healthStatus.checkedAt}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <h3 className="text-xs font-bold uppercase tracking-wide text-[#5C6573]">
+                    Configured Environment Variables (Booleans Only)
+                  </h3>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                    {Object.entries(healthStatus.configured).map(([name, isSet]) => (
+                      <div
+                        key={name}
+                        className="flex items-center justify-between gap-2 rounded-xl border border-[#EFE6D5] bg-[#FFF8EE]/40 px-3.5 py-2.5 text-xs"
+                      >
+                        <code className="font-mono font-semibold text-[#1F2937] truncate">{name}</code>
+                        <span
+                          className={`shrink-0 font-bold ${isSet ? 'text-[#15803D]' : 'text-[#6B7280]'}`}
+                        >
+                          {isSet ? 'true' : 'false'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="rounded-2xl border border-[#FDE68A] bg-[#FFFBEB] px-4 py-3 text-xs text-[#92400E] space-y-1">
+                  <p className="font-bold">Manual Publishing &amp; Monitoring Note</p>
+                  <p>
+                    Publishing inside Google AI Studio is manual — there is no automatic CI/CD pipeline here.
+                    Check basic traffic in the <strong>AI Studio Analytics</strong> tab, and follow{' '}
+                    <code className="font-mono font-semibold">RELEASE_CHECKLIST.md</code> before every publish.
+                  </p>
+                </div>
+              </div>
+            ) : null}
           </section>
         )}
       </main>

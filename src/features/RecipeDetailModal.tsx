@@ -5,6 +5,7 @@ import {
   ArrowLeftRight,
   Bookmark,
   Bot,
+  CalendarDays,
   Check,
   ChefHat,
   Clock,
@@ -23,6 +24,7 @@ import {
   RefreshCw,
   RotateCcw,
   Send,
+  ShoppingCart,
   Sparkles,
   Thermometer,
   Volume2,
@@ -49,6 +51,7 @@ import {
 } from '../services/pricingMath';
 import {customizeRecipeSmart} from '../services/recipeCustomizer';
 import {reportWrongRecipe, runLiveWebRecipeSearch} from '../services/recipeDb';
+import {isValidNonNegativePriceNumber} from '../utils/formSecurity';
 import {translateAndSpeak} from '../services/translationService';
 import {get3VideoTutorials} from '../services/videoLinks';
 import {
@@ -95,6 +98,8 @@ interface RecipeDetailModalProps {
   onUpdateRecipePhoto?: (recipeId: string, imageUrl: string) => void;
   onToggleSave: (recipe: Recipe) => void;
   onConfirmTasty: (recipe: Recipe) => void;
+  onAddToShoppingList?: (recipe: Recipe, servings: number) => void;
+  onQuickPlanMeal?: (recipe: Recipe, servings: number) => void;
   onStartCookMode: (recipe: Recipe, servings: number, swaps: Record<string, SubstitutionOption>) => void;
   onClose: () => void;
 }
@@ -125,6 +130,8 @@ export function RecipeDetailModal({
   onUpdateRecipePhoto,
   onToggleSave,
   onConfirmTasty,
+  onAddToShoppingList,
+  onQuickPlanMeal,
   onStartCookMode,
   onClose,
 }: RecipeDetailModalProps) {
@@ -149,6 +156,7 @@ export function RecipeDetailModal({
   const [expandedSwapId, setExpandedSwapId] = useState<string | null>(null);
   const [editingPriceId, setEditingPriceId] = useState<string | null>(null);
   const [draftPrice, setDraftPrice] = useState('');
+  const [priceError, setPriceError] = useState<string | null>(null);
   const [justVerified, setJustVerified] = useState(false);
   const [showNoOven, setShowNoOven] = useState(false);
   const [generatingPhoto, setGeneratingPhoto] = useState(false);
@@ -422,10 +430,17 @@ export function RecipeDetailModal({
   };
 
   const handleSavePrice = (ingId: string) => {
-    const val = Number(draftPrice);
-    if (Number.isFinite(val) && val >= 0) {
-      onUpdateCustomPrice(ingId, val);
+    if (!isValidNonNegativePriceNumber(draftPrice)) {
+      const parsed = Number(draftPrice);
+      setPriceError(
+        Number.isFinite(parsed) && parsed < 0
+          ? 'Price cannot be negative.'
+          : 'Enter a valid non-negative price.'
+      );
+      return;
     }
+    setPriceError(null);
+    onUpdateCustomPrice(ingId, Number(draftPrice));
     setEditingPriceId(null);
     setDraftPrice('');
   };
@@ -462,7 +477,7 @@ export function RecipeDetailModal({
         <div className="flex-1 overflow-y-auto pb-28">
           {/* Hero Visual */}
           <div className="relative h-56 w-full sm:h-64">
-            <RecipeVisual recipe={recipe} className="h-full w-full" hideLabel />
+            <RecipeVisual recipe={recipe} className="h-full w-full" hideLabel priority />
             <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/75 via-black/25 to-transparent" />
 
             <div className="absolute top-4 end-4 flex items-center gap-2 pt-safe">
@@ -933,7 +948,27 @@ export function RecipeDetailModal({
             <section>
               <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
                 <h3 className="text-base font-bold text-[#1F2937]">{labels.ingredients}</h3>
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  {onAddToShoppingList && (
+                    <button
+                      type="button"
+                      onClick={() => onAddToShoppingList(workingRecipe, servings)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[#1B7A43]/30 bg-white px-2.5 py-1.5 text-xs font-bold text-[#1B7A43] transition hover:bg-[#1B7A43] hover:text-white"
+                    >
+                      <ShoppingCart className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Add to List</span>
+                    </button>
+                  )}
+                  {onQuickPlanMeal && (
+                    <button
+                      type="button"
+                      onClick={() => onQuickPlanMeal(workingRecipe, servings)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[#F58220]/30 bg-white px-2.5 py-1.5 text-xs font-bold text-[#B45309] transition hover:bg-[#F58220] hover:text-white"
+                    >
+                      <CalendarDays className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Plan Meal</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -942,7 +977,7 @@ export function RecipeDetailModal({
                     }}
                     className="text-xs font-bold text-[#1B7A43] hover:underline flex items-center gap-1"
                   >
-                    🛒 Buy Ingredients Nearby
+                    Buy Nearby
                   </button>
                   <span className="text-xs text-[#5C6573]">Tap price to edit local cost</span>
                 </div>
@@ -1021,33 +1056,44 @@ export function RecipeDetailModal({
                             )}
                           </button>
                           {isEditing ? (
-                            <div className="flex items-center gap-1">
-                              <input
-                                type="number"
-                                min={0}
-                                step="any"
-                                value={draftPrice}
-                                onChange={(e) => setDraftPrice(e.target.value)}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter') handleSavePrice(ing.id);
-                                }}
-                                aria-label={`Custom price for ${ing.name}`}
-                                className="w-20 rounded-lg border border-[#1B7A43] px-2 py-1 text-xs tabular-nums"
-                                autoFocus
-                              />
-                              <button
-                                type="button"
-                                onClick={() => handleSavePrice(ing.id)}
-                                className="rounded-lg bg-[#1B7A43] px-2 py-1 text-xs font-semibold text-white"
-                              >
-                                OK
-                              </button>
+                            <div className="flex flex-col items-end gap-1">
+                              <div className="flex items-center gap-1">
+                                <input
+                                  type="number"
+                                  min={0}
+                                  step="any"
+                                  value={draftPrice}
+                                  onChange={(e) => {
+                                    setDraftPrice(e.target.value);
+                                    if (priceError) setPriceError(null);
+                                  }}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') handleSavePrice(ing.id);
+                                  }}
+                                  aria-label={`Custom price for ${ing.name}`}
+                                  className="w-20 rounded-lg border border-[#1B7A43] px-2 py-1 text-xs tabular-nums"
+                                  autoFocus
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => handleSavePrice(ing.id)}
+                                  className="rounded-lg bg-[#1B7A43] px-2 py-1 text-xs font-semibold text-white"
+                                >
+                                  OK
+                                </button>
+                              </div>
+                              {priceError && (
+                                <span role="alert" className="text-[10px] font-medium text-[#DC2626]">
+                                  {priceError}
+                                </span>
+                              )}
                             </div>
                           ) : (
                             <button
                               type="button"
                               onClick={() => {
                                 setEditingPriceId(ing.id);
+                                setPriceError(null);
                                 setDraftPrice(String(computed.originalCost));
                               }}
                               title="Edit local market price"

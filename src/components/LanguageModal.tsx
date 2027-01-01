@@ -3,6 +3,7 @@ import {AnimatePresence, motion} from 'framer-motion';
 import {Check, Globe, Search, X} from 'lucide-react';
 import {LANGUAGES_200} from '../data/languages200';
 import {listCachedLanguageCodes} from '../services/i18nCache';
+import {useDebouncedValue} from '../hooks/useDebouncedValue';
 import type {LanguageEntry} from '../types/kitchen';
 
 interface LanguageModalProps {
@@ -23,6 +24,7 @@ export function LanguageModal({
   title,
 }: LanguageModalProps) {
   const [query, setQuery] = useState('');
+  const debouncedQuery = useDebouncedValue(query, 250);
   const [regionFilter, setRegionFilter] = useState<string>('All');
 
   const cachedCodes = useMemo(() => new Set(listCachedLanguageCodes()), [open]);
@@ -33,7 +35,7 @@ export function LanguageModal({
   }, []);
 
   const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = debouncedQuery.trim().toLowerCase();
     return LANGUAGES_200.filter((lang) => {
       if (regionFilter !== 'All' && lang.region !== regionFilter) return false;
       if (!q) return true;
@@ -44,7 +46,7 @@ export function LanguageModal({
         lang.region.toLowerCase().includes(q)
       );
     });
-  }, [query, regionFilter]);
+  }, [debouncedQuery, regionFilter]);
 
   return (
     <AnimatePresence>

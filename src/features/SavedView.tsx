@@ -1,21 +1,35 @@
 import {Bookmark, BookOpen, CheckCircle2, Globe, Wifi, WifiOff} from 'lucide-react';
+import {CookingToolsPanel} from '../components/CookingToolsPanel';
 import {KitchenBot2D} from '../components/KitchenBot2D';
 import {RecipeVisual} from '../components/RecipeVisual';
 import {getLanguageEntry} from '../data/languages200';
 import {listCachedLanguageCodes} from '../services/i18nCache';
 import {getRecipeChunkManifestPreview} from '../services/recipeRepository';
 import type {Recipe, UILabels, VerifiedRecipeRecord} from '../types/kitchen';
+import type {MealPlanEntry, MealSlot, ShoppingListItem, WeekDay} from '../utils/mealPlanner';
 
 interface SavedViewProps {
   labels: UILabels;
   languageCode: string;
   isOnline: boolean;
   savedRecipes: Recipe[];
+  availableRecipes: Recipe[];
   verifiedRecords: VerifiedRecipeRecord[];
+  shoppingList: ShoppingListItem[];
+  mealPlan: MealPlanEntry[];
   reduceAnimations: boolean;
   onOpenRecipe: (recipe: Recipe) => void;
   onGoDiscover: () => void;
   onOpenCookbooks: () => void;
+  onAddCustomItem: (name: string, qty: string, unit: string) => string | null;
+  onToggleItem: (id: string) => void;
+  onRemoveItem: (id: string) => void;
+  onClearChecked: () => void;
+  onClearAllItems: () => void;
+  onAssignMeal: (day: WeekDay, slot: MealSlot, recipe: Recipe, servings: number) => void;
+  onRemoveMeal: (slotKey: string) => void;
+  onGenerateWeeklyList: () => void;
+  onNotify: (msg: string) => void;
 }
 
 export function SavedView({
@@ -23,11 +37,23 @@ export function SavedView({
   languageCode,
   isOnline,
   savedRecipes,
+  availableRecipes,
   verifiedRecords,
+  shoppingList,
+  mealPlan,
   reduceAnimations,
   onOpenRecipe,
   onGoDiscover,
   onOpenCookbooks,
+  onAddCustomItem,
+  onToggleItem,
+  onRemoveItem,
+  onClearChecked,
+  onClearAllItems,
+  onAssignMeal,
+  onRemoveMeal,
+  onGenerateWeeklyList,
+  onNotify,
 }: SavedViewProps) {
   const cachedLangs = listCachedLanguageCodes();
   const chunks = getRecipeChunkManifestPreview();
@@ -60,6 +86,24 @@ export function SavedView({
           <span>Open Cookbooks Library</span>
         </button>
       </section>
+
+      {/* Shopping List & Weekly Meal Planner */}
+      <CookingToolsPanel
+        availableRecipes={availableRecipes}
+        savedRecipes={savedRecipes}
+        shoppingList={shoppingList}
+        mealPlan={mealPlan}
+        onAddCustomItem={onAddCustomItem}
+        onToggleItem={onToggleItem}
+        onRemoveItem={onRemoveItem}
+        onClearChecked={onClearChecked}
+        onClearAllItems={onClearAllItems}
+        onAssignMeal={onAssignMeal}
+        onRemoveMeal={onRemoveMeal}
+        onGenerateWeeklyList={onGenerateWeeklyList}
+        onOpenRecipe={onOpenRecipe}
+        onNotify={onNotify}
+      />
 
       {/* My Verified Recipes */}
       <section>
@@ -134,7 +178,7 @@ export function SavedView({
                 onClick={() => onOpenRecipe(recipe)}
                 className="group flex flex-col overflow-hidden rounded-2xl bg-white text-start border border-[#EFE6D5] transition hover:border-[#1B7A43]"
               >
-                <RecipeVisual recipe={recipe} className="h-36 w-full" />
+                <RecipeVisual recipe={recipe} className="aspect-[16/10] w-full" />
                 <div className="p-4">
                   <p className="text-xs text-[#5C6573]">
                     {recipe.cuisine} · {recipe.prepMinutes + recipe.cookMinutes} min

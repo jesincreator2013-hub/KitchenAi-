@@ -1,7 +1,9 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { MapPin, Navigation, ShoppingBag, Wrench, Search, X, RefreshCw, Star, ExternalLink } from 'lucide-react';
 import { findNearbyStores, getSavedLocation, saveUserLocation, getCurrentDevicePosition, StoreItem } from '../services/locationStores';
+import { checkBotProtection, checkSlidingWindowRateLimit, trimText } from '../utils/formSecurity';
+import { TurnstileWidget, verifyClientTurnstileToken } from './TurnstileWidget';
 
 interface NearbyStoresSheetProps {
   isOpen: boolean;
@@ -21,7 +23,11 @@ export const NearbyStoresSheet: React.FC<NearbyStoresSheetProps> = ({
   const [coords, setCoords] = useState<{ lat: number; lng: number }>({ lat: 6.9271, lng: 79.8612 });
   const [isEditingLocation, setIsEditingLocation] = useState(false);
   const [manualInput, setManualInput] = useState('');
+  const [honeypot, setHoneypot] = useState('');
+  const [turnstileToken, setTurnstileToken] = useState('');
+  const [turnstileResetKey, setTurnstileResetKey] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const formLoadedAtRef = useRef<number>(Date.now());
 
   useEffect(() => {
     const saved = getSavedLocation();
@@ -84,17 +90,52 @@ export const NearbyStoresSheet: React.FC<NearbyStoresSheetProps> = ({
     }
   };
 
-  const handleManualSave = (e: React.FormEvent) => {
+  const handleManualSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!manualInput.trim()) return;
-    const label = manualInput.trim();
+    const botCheck = checkBotProtection({
+      honeypotValue: honeypot,
+      formLoadedAtMs: formLoadedAtRef.current,
+    });
+    if (!botCheck.allowed) {
+      if (botCheck.blockedSilently) {
+        setIsEditingLocation(false);
+        return;
+      }
+      setErrorMsg(botCheck.message || 'Please wait a moment before submitting the form.');
+      return;
+    }
+
+    const label = trimText(manualInput, 80);
+    if (label.length < 2) {
+      setErrorMsg('Please enter at least 2 characters for your city or neighborhood.');
+      return;
+    }
+
+    const rate = checkSlidingWindowRateLimit('nearby-location');
+    if (!rate.allowed) {
+      setErrorMsg(rate.message || 'Too many submissions right now. Please wait a moment and try again.');
+      return;
+    }
+
+    const turnstileCheck = await verifyClientTurnstileToken(turnstileToken, 'nearby-location');
+    if (!turnstileCheck.ok) {
+      setErrorMsg(turnstileCheck.message || 'Security check failed. Please try again.');
+      setTurnstileToken('');
+      setTurnstileResetKey((prev) => prev + 1);
+      return;
+    }
+
     // Approximate coordinates based on standard city names or default Colombo
     const newCoords = coords;
+    setErrorMsg(null);
     setLocationLabel(label);
     saveUserLocation({ lat: newCoords.lat, lng: newCoords.lng, label });
     setIsEditingLocation(false);
     setManualInput('');
-    loadStores(newCoords, category);
+    setHoneypot('');
+    setTurnstileToken('');
+    setTurnstileResetKey((prev) => prev + 1);
+    void loadStores(newCoords, category);
   };
 
   return (
@@ -118,7 +159,12 @@ export const NearbyStoresSheet: React.FC<NearbyStoresSheetProps> = ({
                   <div className="flex items-center gap-2 text-xs text-[#5C6573]">
                     <span>{locationLabel}</span>
                     <button
-                      onClick={() => setIsEditingLocation(true)}
+                      onClick={() => {
+                        formLoadedAtRef.current = Date.now();
+                        setHoneypot('');
+                        setErrorMsg(null);
+                        setIsEditingLocation(true);
+                      }}
                       className="text-[#1B7A43] underline font-medium hover:text-[#156336]"
                     >
                       Change
@@ -145,28 +191,48 @@ export const NearbyStoresSheet: React.FC<NearbyStoresSheetProps> = ({
 
             {/* Manual Location Input Modal/Bar */}
             {isEditingLocation && (
-              <form onSubmit={handleManualSave} className="p-4 bg-[#F8F5F0] border-b border-[#EFE6DB] flex gap-2">
-                <input
-                  type="text"
-                  placeholder="Enter city, neighborhood or area (e.g., Kandy, London, Chicago)"
-                  value={manualInput}
-                  onChange={(e) => setManualInput(e.target.value)}
-                  className="flex-1 px-4 py-2 bg-white rounded-xl border border-[#EFE6DB] text-sm focus:outline-none focus:ring-2 focus:ring-[#1B7A43]"
-                  autoFocus
+              <form onSubmit={(e) => void handleManualSave(e)} className="p-4 bg-[#F8F5F0] border-b border-[#EFE6DB] space-y-2.5">
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    name="website"
+                    value={honeypot}
+                    onChange={(e) => setHoneypot(e.target.value)}
+                    tabIndex={-1}
+                    autoComplete="off"
+                    aria-hidden="true"
+                    className="pointer-events-none fixed -left-[9999px] h-0 w-0 opacity-0"
+                  />
+                  <input
+                    type="text"
+                    maxLength={80}
+                    placeholder="Enter city, neighborhood or area (e.g., Kandy, London, Chicago)"
+                    value={manualInput}
+                    onChange={(e) => setManualInput(e.target.value)}
+                    className="flex-1 px-4 py-2 bg-white rounded-xl border border-[#EFE6DB] text-sm focus:outline-none focus:ring-2 focus:ring-[#1B7A43]"
+                    autoFocus
+                  />
+                  <button
+                    type="submit"
+                    className="px-4 py-2 bg-[#1B7A43] hover:bg-[#156336] text-white text-sm font-bold rounded-xl transition"
+                  >
+                    Save
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setIsEditingLocation(false)}
+                    className="px-3 py-2 bg-gray-200 hover:bg-gray-300 text-gray-700 text-sm font-medium rounded-xl transition"
+                  >
+                    Cancel
+                  </button>
+                </div>
+                <TurnstileWidget
+                  action="nearby-location"
+                  resetKey={turnstileResetKey}
+                  onVerify={(token) => setTurnstileToken(token)}
+                  onExpire={() => setTurnstileToken('')}
+                  onError={() => setTurnstileToken('')}
                 />
-                <button
-                  type="submit"
-                  className="px-4 py-2 bg-[#1B7A43] hover:bg-[#156336] text-white text-sm font-bold rounded-xl transition"
-                >
-                  Save
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setIsEditingLocation(false)}
-                  className="px-3 py-2 bg-gray-200 hover:bg-gray-300 text-gray-700 text-sm font-medium rounded-xl transition"
-                >
-                  Cancel
-                </button>
               </form>
             )}
 

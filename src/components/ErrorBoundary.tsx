@@ -1,5 +1,6 @@
 import React from 'react';
 import { safeStorage } from '../utils/safeStorage';
+import { toSafeErrorMessage } from '../utils/formSecurity';
 
 interface ErrorBoundaryProps {
   children: React.ReactNode;
@@ -20,8 +21,11 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
   };
 
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {
-    const raw = error?.message || 'Unexpected rendering error.';
-    const shortMsg = raw.length > 180 ? `${raw.slice(0, 177)}...` : raw;
+    const safeMsg = toSafeErrorMessage(
+      error,
+      'An unexpected error occurred while displaying this page.'
+    );
+    const shortMsg = safeMsg.length > 180 ? `${safeMsg.slice(0, 177)}...` : safeMsg;
     return { hasError: true, message: shortMsg };
   }
 
@@ -29,6 +33,32 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
     const label = this.props.sectionName || 'KitchenAI';
     console.error(`[ErrorBoundary:${label}]`, error, info.componentStack);
   }
+
+  handleReloadPage = (): void => {
+    try {
+      window.location.reload();
+    } catch {
+      this.setState({ hasError: false, message: '' });
+    }
+  };
+
+  handleBackToHome = (): void => {
+    this.setState({ hasError: false, message: '' });
+    if (this.props.onReset) {
+      try {
+        this.props.onReset();
+      } catch {
+        // Ignore errors from optional reset callback
+      }
+    }
+    try {
+      if (window.location.pathname !== '/' || window.location.hash) {
+        window.location.assign('/');
+      }
+    } catch {
+      // Ignore navigation errors in restricted frames
+    }
+  };
 
   handleReloadSection = (): void => {
     this.setState({ hasError: false, message: '' });
@@ -43,11 +73,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
 
   handleResetCacheAndReload = (): void => {
     safeStorage.clearKitchenCaches();
-    try {
-      window.location.reload();
-    } catch {
-      this.setState({ hasError: false, message: '' });
-    }
+    this.handleReloadPage();
   };
 
   render(): React.ReactNode {
@@ -61,28 +87,28 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
       return (
         <div
           role="alert"
-          className="rounded-2xl border border-amber-200 bg-amber-50/90 p-4 text-left text-stone-800 shadow-sm"
+          className="rounded-2xl border border-[#FDE68A] bg-[#FFFBEB] p-4 text-left text-[#1F2937] shadow-xs"
         >
-          <p className="text-sm font-semibold text-stone-900">
-            {section} ran into a problem
+          <p className="text-sm font-bold text-[#1F2937]">
+            Something went wrong in {section}
           </p>
-          <p className="mt-1 break-words text-xs text-stone-600">
+          <p className="mt-1 break-words text-xs text-[#5C6573]">
             {this.state.message || 'Please try reloading this section.'}
           </p>
           <div className="mt-3 flex flex-wrap gap-2">
             <button
               type="button"
               onClick={this.handleReloadSection}
-              className="rounded-lg bg-stone-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-stone-800"
+              className="rounded-xl bg-[#1B7A43] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#156336]"
             >
-              Reload Section
+              Reload Page
             </button>
             <button
               type="button"
-              onClick={this.handleResetCacheAndReload}
-              className="rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-50"
+              onClick={this.handleBackToHome}
+              className="rounded-xl border border-[#EFE6D5] bg-white px-3 py-1.5 text-xs font-bold text-[#1F2937] hover:border-[#1B7A43]"
             >
-              Reset Local Cache &amp; Reload
+              Back to Home
             </button>
           </div>
         </div>
@@ -92,34 +118,41 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
     return (
       <div
         role="alert"
-        className="flex min-h-[260px] w-full items-center justify-center bg-[#faf7f2] p-6"
+        className="flex min-h-screen w-full items-center justify-center bg-[#FFF8EE] p-6"
       >
-        <div className="w-full max-w-md rounded-2xl border border-stone-200 bg-white p-6 text-center shadow-sm">
-          <div className="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-full bg-amber-100 text-lg font-bold text-amber-800">
+        <div className="w-full max-w-md rounded-3xl border border-[#EFE6D5] bg-white p-7 text-center shadow-xs">
+          <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-[#FEF3C7] text-lg font-bold text-[#92400E]">
             !
           </div>
-          <h2 className="text-lg font-semibold text-stone-900">
-            {section} ran into a problem
-          </h2>
-          <p className="mt-2 break-words rounded-lg bg-stone-50 px-3 py-2 text-xs text-stone-600">
-            {this.state.message || 'An unexpected error occurred while displaying this view.'}
+          <h1 className="font-display text-xl font-bold text-[#1F2937]">
+            Something went wrong
+          </h1>
+          <p className="mt-2 break-words rounded-xl bg-[#FFF8EE] px-3.5 py-2.5 text-xs text-[#5C6573]">
+            {this.state.message || 'An unexpected error occurred while displaying this page.'}
           </p>
-          <div className="mt-5 flex flex-col gap-2 sm:flex-row sm:justify-center">
+          <div className="mt-5 flex flex-col gap-2.5 sm:flex-row sm:justify-center">
             <button
               type="button"
-              onClick={this.handleReloadSection}
-              className="rounded-xl bg-stone-900 px-4 py-2 text-sm font-medium text-white hover:bg-stone-800"
+              onClick={this.handleReloadPage}
+              className="rounded-xl bg-[#1B7A43] px-5 py-2.5 text-sm font-bold text-white transition hover:bg-[#156336] min-h-[44px]"
             >
-              Reload Section
+              Reload Page
             </button>
             <button
               type="button"
-              onClick={this.handleResetCacheAndReload}
-              className="rounded-xl border border-stone-300 bg-white px-4 py-2 text-sm font-medium text-stone-700 hover:bg-stone-50"
+              onClick={this.handleBackToHome}
+              className="rounded-xl border border-[#EFE6D5] bg-white px-5 py-2.5 text-sm font-bold text-[#1F2937] transition hover:border-[#1B7A43] min-h-[44px]"
             >
-              Reset Local Cache &amp; Reload
+              Back to Home
             </button>
           </div>
+          <button
+            type="button"
+            onClick={this.handleResetCacheAndReload}
+            className="mt-4 text-[11px] font-semibold text-[#5C6573] underline hover:text-[#1F2937]"
+          >
+            Reset local cache &amp; reload
+          </button>
         </div>
       </div>
     );

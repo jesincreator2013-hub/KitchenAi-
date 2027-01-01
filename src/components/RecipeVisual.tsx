@@ -9,9 +9,15 @@ interface RecipeVisualProps {
   recipe: Recipe;
   className?: string;
   hideLabel?: boolean;
+  priority?: boolean;
 }
 
-export function RecipeVisual({recipe, className = '', hideLabel = false}: RecipeVisualProps) {
+export function RecipeVisual({
+  recipe,
+  className = '',
+  hideLabel = false,
+  priority = false,
+}: RecipeVisualProps) {
   const safeTitle = recipe?.title || 'KitchenAI Dish';
   const safeCuisine = recipe?.cuisine || 'Global';
   const isSweet = recipe?.category === 'Sweets' || safeCuisine === 'Sweets';
@@ -72,8 +78,12 @@ export function RecipeVisual({recipe, className = '', hideLabel = false}: Recipe
         <motion.img
           src={activeSrc}
           alt={recipe.title}
+          width={640}
+          height={480}
           referrerPolicy="no-referrer"
-          loading="lazy"
+          loading={priority ? 'eager' : 'lazy'}
+          fetchPriority={priority ? 'high' : undefined}
+          decoding="async"
           initial={{opacity: 0}}
           animate={{opacity: loaded ? 1 : 0}}
           transition={{duration: 0.35, ease: 'easeOut'}}

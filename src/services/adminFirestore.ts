@@ -28,6 +28,11 @@ import {
   validateOrderInput,
 } from '../config/adminConfig';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import {
+  checkBotProtection,
+  checkSlidingWindowRateLimit,
+  trimText,
+} from '../utils/formSecurity';
 
 export interface CatalogItemDoc extends CatalogItemInput {
   id: string;
@@ -316,6 +321,25 @@ export async function getAdminSettings(): Promise<AdminSettingsDoc | null> {
   }
 }
 
+export interface PublicStoreAnnouncement {
+  storeName: string;
+  announcement: string;
+}
+
+export async function getPublicStoreAnnouncement(): Promise<PublicStoreAnnouncement | null> {
+  try {
+    const snap = await getDoc(doc(db, 'publicStore', 'announcement'));
+    if (!snap.exists()) return null;
+    const data = snap.data() as { storeName?: unknown; announcement?: unknown };
+    return {
+      storeName: typeof data.storeName === 'string' ? data.storeName.trim() : 'KitchenAI Store',
+      announcement: typeof data.announcement === 'string' ? data.announcement.trim() : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function saveAdminSettings(input: AdminSettingsInput): Promise<void> {
   const validationError = validateAdminSettingsInput(input);
   if (validationError) throw new Error(validationError);
@@ -330,6 +354,17 @@ export async function saveAdminSettings(input: AdminSettingsInput): Promise<void
       updatedBy: uid,
     };
     await setDoc(doc(db, 'adminSettings', 'store'), payload);
+    // Mirror non-PII fields only so customers can see the announcement without exposing WhatsApp numbers.
+    try {
+      await setDoc(doc(db, 'publicStore', 'announcement'), {
+        storeName: payload.storeName,
+        announcement: payload.announcement,
+        updatedAt: serverTimestamp(),
+        updatedBy: uid,
+      });
+    } catch {
+      // Non-fatal if rules have not been republished yet.
+    }
     await writeAuditLog('update_settings', 'settings', 'store', `Saved settings for "${payload.storeName}"`);
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
@@ -339,15 +374,37 @@ export async function saveAdminSettings(input: AdminSettingsInput): Promise<void
 // ---------------------------------------------------------------------------
 // Public Create-Only Inquiries + Admin-Only Management
 // ---------------------------------------------------------------------------
-export async function submitPublicInquiry(input: InquiryInput): Promise<string> {
-  const validationError = validateInquiryInput(input);
+export async function submitPublicInquiry(
+  input: InquiryInput,
+  botMeta?: { honeypotValue?: string; formLoadedAtMs?: number }
+): Promise<string> {
+  if (botMeta) {
+    const botCheck = checkBotProtection({
+      honeypotValue: botMeta.honeypotValue,
+      formLoadedAtMs: botMeta.formLoadedAtMs,
+    });
+    if (!botCheck.allowed) {
+      if (botCheck.blockedSilently) return '';
+      throw new Error(botCheck.message || 'Please wait a moment before submitting the form.');
+    }
+  }
+  const rateCheck = checkSlidingWindowRateLimit('public-inquiry');
+  if (!rateCheck.allowed) {
+    throw new Error(rateCheck.message || 'Too many submissions right now. Please wait a moment and try again.');
+  }
+  const cleaned: InquiryInput = {
+    name: trimText(input.name),
+    contact: trimText(input.contact),
+    message: trimText(input.message),
+  };
+  const validationError = validateInquiryInput(cleaned);
   if (validationError) throw new Error(validationError);
   const path = 'inquiries';
   try {
     const payload = {
-      name: input.name.trim(),
-      contact: input.contact.trim(),
-      message: input.message.trim(),
+      name: cleaned.name,
+      contact: cleaned.contact,
+      message: cleaned.message,
       status: 'new' as const,
       createdAt: serverTimestamp(),
     };

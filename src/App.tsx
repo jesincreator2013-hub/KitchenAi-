@@ -10,18 +10,20 @@ import {
   Globe,
   GraduationCap,
   LifeBuoy,
+  Megaphone,
   Mic,
   MicOff,
   RefreshCw,
   Search,
   Settings,
+  ShoppingBag,
   Sparkles,
   WifiOff,
+  X,
 } from 'lucide-react';
 import {ConfettiBurst} from './components/ConfettiBurst';
 import {RisingCakeOvenScene, SizzlingPanScene} from './components/CookingAnimations';
 import {ErrorBoundary} from './components/ErrorBoundary';
-import {LanguageModal} from './components/LanguageModal';
 import {KitchenBot2D} from './components/KitchenBot2D';
 import {RecipeVisual} from './components/RecipeVisual';
 import {BAKING_RECIPES} from './data/bakingRecipes';
@@ -35,15 +37,16 @@ import {
 } from './data/languages';
 import {STARTER_RECIPES} from './data/starterRecipes';
 import {VERIFIED_SWEETS} from './data/verifiedSweets';
-import {CookModeOverlay} from './features/CookModeOverlay';
-import {CookbooksView} from './features/CookbooksView';
-import {Course30View} from './features/Course30View';
-import {KitchenAIView} from './features/KitchenAIView';
-import {LiveChefModal} from './features/LiveChefModal';
-import {RecipeDetailModal} from './features/RecipeDetailModal';
-import {RescueSolverModal} from './features/RescueSolverModal';
-import {SavedView} from './features/SavedView';
 import {isAdminRoutePath} from './config/adminConfig';
+
+const LazyNotFoundPage = lazy(async () => {
+  const {NotFoundPage} = await import('./components/NotFoundPage');
+  return {default: NotFoundPage};
+});
+const LazySavedView = lazy(async () => {
+  const {SavedView} = await import('./features/SavedView');
+  return {default: SavedView};
+});
 
 const LazyAdminPortal = lazy(async () => {
   const [{AdminAuthProvider}, {AdminPanel}] = await Promise.all([
@@ -60,8 +63,65 @@ const LazyAdminPortal = lazy(async () => {
     },
   };
 });
-import {SettingsView} from './features/SettingsView';
-import {NearbyStoresSheet} from './components/NearbyStoresSheet';
+const LazyStoreView = lazy(async () => {
+  const {StoreView} = await import('./features/StoreView');
+  return {default: StoreView};
+});
+const LazyKitchenAIView = lazy(async () => {
+  const {KitchenAIView} = await import('./features/KitchenAIView');
+  return {default: KitchenAIView};
+});
+const LazyCourse30View = lazy(async () => {
+  const {Course30View} = await import('./features/Course30View');
+  return {default: Course30View};
+});
+const LazyCookbooksView = lazy(async () => {
+  const {CookbooksView} = await import('./features/CookbooksView');
+  return {default: CookbooksView};
+});
+const LazySettingsView = lazy(async () => {
+  const {SettingsView} = await import('./features/SettingsView');
+  return {default: SettingsView};
+});
+const LazyRecipeDetailModal = lazy(async () => {
+  const {RecipeDetailModal} = await import('./features/RecipeDetailModal');
+  return {default: RecipeDetailModal};
+});
+const LazyCookModeOverlay = lazy(async () => {
+  const {CookModeOverlay} = await import('./features/CookModeOverlay');
+  return {default: CookModeOverlay};
+});
+const LazyLiveChefModal = lazy(async () => {
+  const {LiveChefModal} = await import('./features/LiveChefModal');
+  return {default: LiveChefModal};
+});
+const LazyRescueSolverModal = lazy(async () => {
+  const {RescueSolverModal} = await import('./features/RescueSolverModal');
+  return {default: RescueSolverModal};
+});
+const LazyNearbyStoresSheet = lazy(async () => {
+  const {NearbyStoresSheet} = await import('./components/NearbyStoresSheet');
+  return {default: NearbyStoresSheet};
+});
+const LazyLanguageModal = lazy(async () => {
+  const {LanguageModal} = await import('./components/LanguageModal');
+  return {default: LanguageModal};
+});
+import {
+  addCustomShoppingItem,
+  addRecipeIngredientsToList,
+  assignMealPlanSlot,
+  buildWeeklyShoppingList,
+  clearCheckedShoppingItems,
+  removeMealPlanSlot,
+  removeShoppingItem,
+  toggleShoppingItem,
+  type MealPlanEntry,
+  type MealSlot,
+  type ShoppingListItem,
+  type WeekDay,
+} from './utils/mealPlanner';
+import {useDebouncedValue} from './hooks/useDebouncedValue';
 import {useOnlineStatus} from './hooks/useOnlineStatus';
 import {triggerHaptic} from './platform/capacitorBridge';
 import {
@@ -109,7 +169,51 @@ const STORAGE_KEYS = {
   verified: 'kitchenai_verified_v1',
   generated: 'kitchenai_generated_v1',
   course: 'kitchenai_course_v1',
+  shopping: 'kitchenai_shopping_v1',
+  mealPlan: 'kitchenai_mealplan_v1',
 };
+
+const KNOWN_PUBLIC_PATHS = new Set([
+  '',
+  '/',
+  '/index.html',
+  '/discover',
+  '/kitchen-ai',
+  '/course',
+  '/cookbooks',
+  '/saved',
+  '/store',
+  '/settings',
+]);
+
+function isUnknownAppRoute(pathname: string, hash: string): boolean {
+  if (isAdminRoutePath(pathname, hash)) return false;
+  const clean = String(pathname || '/').replace(/\/+$/, '').toLowerCase();
+  if (!clean) return false;
+  return !KNOWN_PUBLIC_PATHS.has(clean);
+}
+
+function getTabFromPath(pathname: string): AppTab | null {
+  const clean = String(pathname || '/').replace(/\/+$/, '').toLowerCase();
+  switch (clean) {
+    case '/store':
+      return 'store';
+    case '/kitchen-ai':
+      return 'kitchen-ai';
+    case '/course':
+      return 'course';
+    case '/cookbooks':
+      return 'cookbooks';
+    case '/saved':
+      return 'saved';
+    case '/settings':
+      return 'settings';
+    case '/discover':
+      return 'discover';
+    default:
+      return null;
+  }
+}
 
 const DEFAULT_COURSE_PROGRESS: CourseProgress = {
   completedDays: [],
@@ -195,17 +299,36 @@ export default function App() {
     return subscribeDbFallbackNotice(setDbFallbackActive);
   }, []);
 
-  const [activeTab, setActiveTab] = useState<AppTab>('discover');
+  const [activeTab, setActiveTab] = useState<AppTab>(() =>
+    typeof window !== 'undefined' ? getTabFromPath(window.location.pathname) ?? 'discover' : 'discover'
+  );
   const [showAdminRoute, setShowAdminRoute] = useState<boolean>(() =>
     typeof window !== 'undefined'
       ? isAdminRoutePath(window.location.pathname, window.location.hash)
       : false
   );
+  const [notFoundPath, setNotFoundPath] = useState<string | null>(() =>
+    typeof window !== 'undefined' && isUnknownAppRoute(window.location.pathname, window.location.hash)
+      ? window.location.pathname
+      : null
+  );
+  const [storeAnnouncement, setStoreAnnouncement] = useState<{storeName: string; announcement: string} | null>(null);
+  const [announcementDismissed, setAnnouncementDismissed] = useState(false);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const syncRoute = () => {
-      setShowAdminRoute(isAdminRoutePath(window.location.pathname, window.location.hash));
+      const p = window.location.pathname;
+      const h = window.location.hash;
+      const admin = isAdminRoutePath(p, h);
+      setShowAdminRoute(admin);
+      if (!admin && isUnknownAppRoute(p, h)) {
+        setNotFoundPath(p);
+      } else {
+        setNotFoundPath(null);
+        const mapped = getTabFromPath(p);
+        if (mapped) setActiveTab(mapped);
+      }
     };
     window.addEventListener('popstate', syncRoute);
     window.addEventListener('hashchange', syncRoute);
@@ -215,6 +338,37 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    if (!isOnline || showAdminRoute || notFoundPath) return;
+    let cancelled = false;
+    import('./services/adminFirestore')
+      .then(({getPublicStoreAnnouncement}) => getPublicStoreAnnouncement())
+      .then((data) => {
+        if (!cancelled && data && data.announcement) {
+          setStoreAnnouncement(data);
+        }
+      })
+      .catch(() => {
+        // Non-fatal: announcement banner simply stays hidden
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOnline, showAdminRoute, notFoundPath]);
+
+  const navigateHome = (tab: AppTab = 'discover') => {
+    if (typeof window !== 'undefined') {
+      try {
+        window.history.pushState({}, '', '/');
+      } catch {
+        window.location.hash = '';
+      }
+    }
+    setNotFoundPath(null);
+    setShowAdminRoute(false);
+    setActiveTab(tab);
+  };
+
   const openAdminRoute = () => {
     if (typeof window !== 'undefined') {
       try {
@@ -223,23 +377,18 @@ export default function App() {
         window.location.hash = '#/admin';
       }
     }
+    setNotFoundPath(null);
     setShowAdminRoute(true);
   };
 
   const exitAdminRoute = () => {
-    if (typeof window !== 'undefined') {
-      try {
-        window.history.pushState({}, '', '/');
-      } catch {
-        window.location.hash = '';
-      }
-    }
-    setShowAdminRoute(false);
+    navigateHome('discover');
   };
   const [cuisineFilter, setCuisineFilter] = useState<CuisineType | 'All' | 'Sweets & Desserts'>('All');
   const [sweetsSubFilter, setSweetsSubFilter] = useState<'all' | 'Sri Lankan' | 'Indian'>('all');
   const [continentFilter, setContinentFilter] = useState<ContinentType | 'All'>('All');
   const [searchQuery, setSearchQuery] = useState('');
+  const debouncedSearchQuery = useDebouncedValue(searchQuery, 280);
   const [semanticOrder, setSemanticOrder] = useState<string[] | null>(null);
   const [isSmartSearching, setIsSmartSearching] = useState(false);
 
@@ -290,6 +439,18 @@ export default function App() {
     const val = loadJSON<unknown>(STORAGE_KEYS.generated, []);
     return Array.isArray(val)
       ? val.filter((r): r is Recipe => Boolean(r && typeof r === 'object' && typeof (r as Recipe).id === 'string'))
+      : [];
+  });
+  const [shoppingList, setShoppingList] = useState<ShoppingListItem[]>(() => {
+    const val = loadJSON<unknown>(STORAGE_KEYS.shopping, []);
+    return Array.isArray(val)
+      ? val.filter((i): i is ShoppingListItem => Boolean(i && typeof i === 'object' && typeof (i as ShoppingListItem).name === 'string'))
+      : [];
+  });
+  const [mealPlan, setMealPlan] = useState<MealPlanEntry[]>(() => {
+    const val = loadJSON<unknown>(STORAGE_KEYS.mealPlan, []);
+    return Array.isArray(val)
+      ? val.filter((m): m is MealPlanEntry => Boolean(m && typeof m === 'object' && typeof (m as MealPlanEntry).slotKey === 'string'))
       : [];
   });
   const [externalRecipes, setExternalRecipes] = useState<Recipe[]>(() =>
@@ -374,10 +535,18 @@ export default function App() {
     safeStorage.set(STORAGE_KEYS.course, courseProgress);
   }, [courseProgress]);
 
+  useEffect(() => {
+    safeStorage.set(STORAGE_KEYS.shopping, shoppingList);
+  }, [shoppingList]);
+
+  useEffect(() => {
+    safeStorage.set(STORAGE_KEYS.mealPlan, mealPlan);
+  }, [mealPlan]);
+
   // Reset pagination when filters/search change
   useEffect(() => {
     setVisibleCount(PAGE_SIZE);
-  }, [cuisineFilter, continentFilter, searchQuery]);
+  }, [cuisineFilter, continentFilter, debouncedSearchQuery]);
 
   // Reset scroll to top on tab switch
   useEffect(() => {
@@ -568,9 +737,13 @@ export default function App() {
     safeStorage.remove(STORAGE_KEYS.verified);
     safeStorage.remove(STORAGE_KEYS.generated);
     safeStorage.remove(STORAGE_KEYS.course);
+    safeStorage.remove(STORAGE_KEYS.shopping);
+    safeStorage.remove(STORAGE_KEYS.mealPlan);
     setSavedIds([]);
     setVerifiedMap({});
     setGeneratedRecipes([]);
+    setShoppingList([]);
+    setMealPlan([]);
     setCourseProgress(DEFAULT_COURSE_PROGRESS);
     setPrefs({
       countryCode: detectDefaultCountry(),
@@ -780,7 +953,7 @@ export default function App() {
   };
 
   const filteredRecipes = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = debouncedSearchQuery.trim().toLowerCase();
     let list = allRecipes.filter((r) => {
       if (cuisineFilter === 'Sweets & Desserts') {
         const isSweetOrDessert =
@@ -813,7 +986,7 @@ export default function App() {
       list = [...list].sort((a, b) => (rankMap.get(a.id) ?? 999) - (rankMap.get(b.id) ?? 999));
     }
     return list;
-  }, [allRecipes, cuisineFilter, sweetsSubFilter, continentFilter, searchQuery, semanticOrder]);
+  }, [allRecipes, cuisineFilter, sweetsSubFilter, continentFilter, debouncedSearchQuery, semanticOrder]);
 
   const savedRecipes = useMemo(
     () => allRecipes.filter((r) => savedIds.includes(r.id)),
@@ -833,11 +1006,39 @@ export default function App() {
     [filteredRecipes, visibleCount]
   );
 
+  const handleAddRecipeToShoppingList = (recipe: Recipe, servings: number) => {
+    setShoppingList((prev) => addRecipeIngredientsToList(prev, recipe, servings));
+    triggerHaptic('success');
+    showToast(`Added "${recipe.title}" ingredients to Shopping List.`);
+  };
+
+  const handleQuickPlanMeal = (recipe: Recipe, servings: number) => {
+    setMealPlan((prev) => assignMealPlanSlot(prev, 'Mon', 'Dinner', recipe, servings));
+    triggerHaptic('success');
+    showToast(`Planned "${recipe.title}" for Monday Dinner — edit in Saved.`);
+  };
+
+  const handleAddCustomShoppingItem = (name: string, qty: string, unit: string): string | null => {
+    const res = addCustomShoppingItem(shoppingList, name, qty, unit);
+    if (res.error) return res.error;
+    setShoppingList(res.items);
+    return null;
+  };
+
+  const handleGenerateWeeklyShoppingList = () => {
+    const map = new Map<string, Recipe>();
+    for (const r of allRecipes) map.set(r.id, r);
+    setShoppingList((prev) => buildWeeklyShoppingList(prev, mealPlan, map));
+    triggerHaptic('success');
+    showToast('Weekly meal plan ingredients added to Shopping List.');
+  };
+
   const navItems: Array<{id: AppTab; label: string; shortLabel: string; icon: typeof Compass}> = [
     {id: 'discover', label: labels.discover, shortLabel: labels.discover, icon: Compass},
     {id: 'kitchen-ai', label: labels.kitchenAi, shortLabel: 'AI Chef', icon: ChefHat},
     {id: 'course', label: '30-Day Course', shortLabel: 'Course', icon: GraduationCap},
     {id: 'saved', label: labels.saved, shortLabel: labels.saved, icon: Bookmark},
+    {id: 'store', label: 'Store', shortLabel: 'Store', icon: ShoppingBag},
     {id: 'settings', label: labels.settings, shortLabel: labels.settings, icon: Settings},
   ];
 
@@ -854,7 +1055,7 @@ export default function App() {
                 <div className="w-full max-w-md rounded-3xl border border-[#EFE6D5] bg-white p-8 text-center shadow-xs">
                   <p className="text-sm font-semibold text-[#1F2937]">Loading Admin Portal...</p>
                   <p className="mt-1 text-xs text-[#5C6573]">
-                    Customers never need to sign in to browse recipes or order via WhatsApp.
+                    Customers never need to sign in to browse recipes or send an inquiry.
                   </p>
                 </div>
               </div>
@@ -863,6 +1064,20 @@ export default function App() {
             <LazyAdminPortal onBackToApp={exitAdminRoute} />
           </Suspense>
         </ErrorBoundary>
+      </MotionConfig>
+    );
+  }
+
+  if (notFoundPath) {
+    return (
+      <MotionConfig reducedMotion={prefs.reduceAnimations ? 'always' : 'user'}>
+        <Suspense fallback={<div className="min-h-screen bg-[#FFF8EE]" />}>
+          <LazyNotFoundPage
+            missingPath={notFoundPath}
+            onGoHome={() => navigateHome('discover')}
+            onBrowseRecipes={() => navigateHome('discover')}
+          />
+        </Suspense>
       </MotionConfig>
     );
   }
@@ -884,6 +1099,9 @@ export default function App() {
               <img
                 src="/assets/aistudio/1798268797572_60f6136d.jpg"
                 alt="KitchenAI mascot"
+                width={32}
+                height={32}
+                decoding="async"
                 className="h-8 w-8 rounded-xl object-cover shadow-xs"
               />
               <span className="font-display text-base sm:text-lg font-bold tracking-tight text-[#1F2937]">
@@ -965,6 +1183,38 @@ export default function App() {
 
         {/* Main Workspace Canvas */}
         <main className="mx-auto w-full max-w-6xl flex-1 px-4 pt-5 pb-24 sm:px-6 md:pb-12">
+          {/* Public Store Announcement Banner (from Firestore publicStore/announcement) */}
+          {storeAnnouncement && storeAnnouncement.announcement && !announcementDismissed && (
+            <div
+              role="status"
+              className="mb-4 flex items-center justify-between gap-3 rounded-2xl border border-[#A7F3D0] bg-[#ECFDF5] px-4 py-2.5 text-xs text-[#065F46]"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <Megaphone className="h-4 w-4 shrink-0 text-[#1B7A43]" aria-hidden="true" />
+                <p className="font-semibold truncate sm:whitespace-normal">
+                  {storeAnnouncement.storeName}: {storeAnnouncement.announcement}
+                </p>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('store')}
+                  className="font-bold text-[#1B7A43] underline"
+                >
+                  View Store
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAnnouncementDismissed(true)}
+                  aria-label="Dismiss announcement"
+                  className="rounded-lg p-1 text-[#065F46] hover:bg-[#1B7A43]/10"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Subtle non-intrusive offline notice */}
           {!isOnline && (
             <div className="mb-4 flex items-center gap-2 rounded-2xl bg-[#FFFBEB] px-4 py-2.5 text-xs font-semibold text-[#92400E] border border-[#FDE68A]">
@@ -999,6 +1249,11 @@ export default function App() {
                 <img
                   src="/src/assets/images/hero_kitchen_spread_1798269568714.jpg"
                   alt="Warm kitchen table with ceramic pot, fresh basil, curry leaves, garlic, and tomatoes"
+                  width={1200}
+                  height={675}
+                  loading="eager"
+                  decoding="async"
+                  fetchPriority="high"
                   referrerPolicy="no-referrer"
                   className="pointer-events-none absolute inset-0 h-full w-full object-cover object-right opacity-95"
                 />
@@ -1321,7 +1576,7 @@ export default function App() {
                               }}
                               className="flex flex-1 flex-col text-start"
                             >
-                              <RecipeVisual recipe={recipe} className="h-44 w-full" />
+                              <RecipeVisual recipe={recipe} className="aspect-[4/3] w-full" />
 
                               <div className="flex flex-1 flex-col p-5">
                                 <div className="flex flex-wrap items-center justify-between gap-1.5 text-xs font-medium text-[#5C6573]">
@@ -1401,89 +1656,158 @@ export default function App() {
 
           {activeTab === 'kitchen-ai' && (
             <ErrorBoundary sectionName="KitchenAI Chat">
-              <KitchenAIView
-                labels={labels}
-                languageCode={prefs.languageCode}
-                countryCode={prefs.countryCode}
-                onUpdateCountryCode={(code) => updatePrefs({countryCode: code})}
-                spiceLevel={prefs.spiceLevel}
-                defaultMealGoal={prefs.mealGoal}
-                equipment={prefs.equipment ?? DEFAULT_EQUIPMENT}
-                onUpdateEquipment={(next) => updatePrefs({equipment: next})}
-                voiceSettings={prefs.voiceSettings ?? DEFAULT_VOICE_SETTINGS}
-                onUpdateVoiceSettings={(next) => updatePrefs({voiceSettings: next})}
-                onOpenLanguageModal={() => setLanguageModalOpen(true)}
-                onOpenLiveChef={() => openLiveChef()}
-                aiRuntimeMode={prefs.aiRuntimeMode}
-                aiEffort={prefs.aiEffort ?? 'fast'}
-                onUpdateAiEffort={(effort) => updatePrefs({aiEffort: effort})}
-                nvidiaModelId={prefs.nvidiaModelId}
-                reduceAnimations={prefs.reduceAnimations}
-                onOpenRecipe={(r, initServings) => {
-                  setSelectedRecipeServings(initServings);
-                  setSelectedRecipe(r);
-                }}
-                onSaveGenerated={handleSaveGenerated}
-              />
+              <Suspense
+                fallback={
+                  <div className="rounded-3xl border border-[#EFE6D5] bg-white p-10 text-center text-sm font-semibold text-[#5C6573]">
+                    Loading Kitchen AI...
+                  </div>
+                }
+              >
+                <LazyKitchenAIView
+                  labels={labels}
+                  languageCode={prefs.languageCode}
+                  countryCode={prefs.countryCode}
+                  onUpdateCountryCode={(code) => updatePrefs({countryCode: code})}
+                  spiceLevel={prefs.spiceLevel}
+                  defaultMealGoal={prefs.mealGoal}
+                  equipment={prefs.equipment ?? DEFAULT_EQUIPMENT}
+                  onUpdateEquipment={(next) => updatePrefs({equipment: next})}
+                  voiceSettings={prefs.voiceSettings ?? DEFAULT_VOICE_SETTINGS}
+                  onUpdateVoiceSettings={(next) => updatePrefs({voiceSettings: next})}
+                  onOpenLanguageModal={() => setLanguageModalOpen(true)}
+                  onOpenLiveChef={() => openLiveChef()}
+                  aiRuntimeMode={prefs.aiRuntimeMode}
+                  aiEffort={prefs.aiEffort ?? 'fast'}
+                  onUpdateAiEffort={(effort) => updatePrefs({aiEffort: effort})}
+                  nvidiaModelId={prefs.nvidiaModelId}
+                  reduceAnimations={prefs.reduceAnimations}
+                  onOpenRecipe={(r, initServings) => {
+                    setSelectedRecipeServings(initServings);
+                    setSelectedRecipe(r);
+                  }}
+                  onSaveGenerated={handleSaveGenerated}
+                />
+              </Suspense>
             </ErrorBoundary>
           )}
 
           {activeTab === 'course' && (
             <ErrorBoundary sectionName="30-Day Course & Voice">
-              <Course30View
-                languageCode={prefs.languageCode}
-                progress={courseProgress}
-                voiceSettings={prefs.voiceSettings ?? DEFAULT_VOICE_SETTINGS}
-                onUpdateVoiceSettings={(next) => updatePrefs({voiceSettings: next})}
-                reduceAnimations={prefs.reduceAnimations}
-                onCompleteDay={handleCompleteCourseDay}
-                onOpenPracticeRecipe={(recipeId) => {
-                  const found =
-                    (recipeId ? allRecipes.find((r) => r.id === recipeId) : undefined) ??
-                    STARTER_RECIPES[0];
-                  if (found) setSelectedRecipe(found);
-                }}
-              />
+              <Suspense
+                fallback={
+                  <div className="rounded-3xl border border-[#EFE6D5] bg-white p-10 text-center text-sm font-semibold text-[#5C6573]">
+                    Loading 30-Day Course...
+                  </div>
+                }
+              >
+                <LazyCourse30View
+                  languageCode={prefs.languageCode}
+                  progress={courseProgress}
+                  voiceSettings={prefs.voiceSettings ?? DEFAULT_VOICE_SETTINGS}
+                  onUpdateVoiceSettings={(next) => updatePrefs({voiceSettings: next})}
+                  reduceAnimations={prefs.reduceAnimations}
+                  onCompleteDay={handleCompleteCourseDay}
+                  onOpenPracticeRecipe={(recipeId) => {
+                    const found =
+                      (recipeId ? allRecipes.find((r) => r.id === recipeId) : undefined) ??
+                      STARTER_RECIPES[0];
+                    if (found) setSelectedRecipe(found);
+                  }}
+                />
+              </Suspense>
             </ErrorBoundary>
           )}
 
           {activeTab === 'cookbooks' && (
             <ErrorBoundary sectionName="Cookbooks">
-              <CookbooksView
-                isOnline={isOnline}
-                languageCode={prefs.languageCode}
-                voiceSettings={prefs.voiceSettings ?? DEFAULT_VOICE_SETTINGS}
-                onBack={() => setActiveTab('discover')}
-                onExtractRecipe={handleExtractRecipeFromBook}
-              />
+              <Suspense
+                fallback={
+                  <div className="rounded-3xl border border-[#EFE6D5] bg-white p-10 text-center text-sm font-semibold text-[#5C6573]">
+                    Loading Cookbooks...
+                  </div>
+                }
+              >
+                <LazyCookbooksView
+                  isOnline={isOnline}
+                  languageCode={prefs.languageCode}
+                  voiceSettings={prefs.voiceSettings ?? DEFAULT_VOICE_SETTINGS}
+                  onBack={() => setActiveTab('discover')}
+                  onExtractRecipe={handleExtractRecipeFromBook}
+                />
+              </Suspense>
             </ErrorBoundary>
           )}
 
           {activeTab === 'saved' && (
             <ErrorBoundary sectionName="Saved Recipes">
-              <SavedView
-                labels={labels}
-                languageCode={prefs.languageCode}
-                isOnline={isOnline}
-                savedRecipes={savedRecipes}
-                verifiedRecords={verifiedList}
-                reduceAnimations={prefs.reduceAnimations}
-                onOpenRecipe={(r) => setSelectedRecipe(r)}
-                onGoDiscover={() => setActiveTab('discover')}
-                onOpenCookbooks={() => setActiveTab('cookbooks')}
-              />
+              <Suspense
+                fallback={
+                  <div className="rounded-3xl border border-[#EFE6D5] bg-white p-8 text-center text-sm font-semibold text-[#5C6573]">
+                    Loading saved recipes...
+                  </div>
+                }
+              >
+                <LazySavedView
+                  labels={labels}
+                  languageCode={prefs.languageCode}
+                  isOnline={isOnline}
+                  savedRecipes={savedRecipes}
+                  availableRecipes={allRecipes}
+                  verifiedRecords={verifiedList}
+                  shoppingList={shoppingList}
+                  mealPlan={mealPlan}
+                  reduceAnimations={prefs.reduceAnimations}
+                  onOpenRecipe={(r) => setSelectedRecipe(r)}
+                  onGoDiscover={() => setActiveTab('discover')}
+                  onOpenCookbooks={() => setActiveTab('cookbooks')}
+                  onAddCustomItem={handleAddCustomShoppingItem}
+                  onToggleItem={(id) => setShoppingList((prev) => toggleShoppingItem(prev, id))}
+                  onRemoveItem={(id) => setShoppingList((prev) => removeShoppingItem(prev, id))}
+                  onClearChecked={() => setShoppingList((prev) => clearCheckedShoppingItems(prev))}
+                  onClearAllItems={() => setShoppingList([])}
+                  onAssignMeal={(day: WeekDay, slot: MealSlot, r: Recipe, servings: number) => {
+                    setMealPlan((prev) => assignMealPlanSlot(prev, day, slot, r, servings));
+                    showToast(`Planned "${r.title}" for ${day} ${slot}.`);
+                  }}
+                  onRemoveMeal={(slotKey) => setMealPlan((prev) => removeMealPlanSlot(prev, slotKey))}
+                  onGenerateWeeklyList={handleGenerateWeeklyShoppingList}
+                  onNotify={showToast}
+                />
+              </Suspense>
+            </ErrorBoundary>
+          )}
+
+          {activeTab === 'store' && (
+            <ErrorBoundary sectionName="Store">
+              <Suspense
+                fallback={
+                  <div className="rounded-3xl border border-[#EFE6D5] bg-white p-10 text-center text-sm font-semibold text-[#5C6573]">
+                    Loading store...
+                  </div>
+                }
+              >
+                <LazyStoreView isOnline={isOnline} />
+              </Suspense>
             </ErrorBoundary>
           )}
 
           {activeTab === 'settings' && (
             <ErrorBoundary sectionName="Settings & Health">
-              <SettingsView
-                prefs={prefs}
-                onUpdatePrefs={updatePrefs}
-                onOpenLanguageModal={() => setLanguageModalOpen(true)}
-                onResetStorage={handleResetStorage}
-                onOpenAdminPortal={openAdminRoute}
-              />
+              <Suspense
+                fallback={
+                  <div className="rounded-3xl border border-[#EFE6D5] bg-white p-10 text-center text-sm font-semibold text-[#5C6573]">
+                    Loading Settings...
+                  </div>
+                }
+              >
+                <LazySettingsView
+                  prefs={prefs}
+                  onUpdatePrefs={updatePrefs}
+                  onOpenLanguageModal={() => setLanguageModalOpen(true)}
+                  onResetStorage={handleResetStorage}
+                  onOpenAdminPortal={openAdminRoute}
+                />
+              </Suspense>
             </ErrorBoundary>
           )}
         </main>
@@ -1508,7 +1832,7 @@ export default function App() {
           className="fixed bottom-0 start-0 end-0 z-30 border-t border-[#EFE6D5] bg-white/95 backdrop-blur-md pb-safe md:hidden"
           aria-label="Mobile navigation"
         >
-          <div className="grid h-16 grid-cols-5 items-center">
+          <div className="grid h-16 grid-cols-6 items-center">
             {navItems.map((item) => {
               const Icon = item.icon;
               const active = activeTab === item.id;
@@ -1550,14 +1874,18 @@ export default function App() {
         </AnimatePresence>
 
         {/* 200+ Languages Searchable Globe Modal */}
-        <LanguageModal
-          open={languageModalOpen}
-          selectedCode={prefs.languageCode}
-          onSelect={handleSelectLanguage}
-          onClose={() => setLanguageModalOpen(false)}
-          searchPlaceholder={labels.searchLanguages}
-          title={labels.allLanguages}
-        />
+        {languageModalOpen && (
+          <Suspense fallback={null}>
+            <LazyLanguageModal
+              open={languageModalOpen}
+              selectedCode={prefs.languageCode}
+              onSelect={handleSelectLanguage}
+              onClose={() => setLanguageModalOpen(false)}
+              searchPlaceholder={labels.searchLanguages}
+              title={labels.allLanguages}
+            />
+          </Suspense>
+        )}
 
         {/* Recipe Detail Modal */}
         <AnimatePresence>
@@ -1569,34 +1897,38 @@ export default function App() {
                 setSelectedRecipe(null);
               }}
             >
-              <RecipeDetailModal
-                recipe={selectedRecipe}
-                labels={labels}
-                languageCode={prefs.languageCode}
-                countryCode={prefs.countryCode}
-                customPrices={prefs.customPrices}
-                initialServings={selectedRecipeServings}
-                equipment={prefs.equipment ?? DEFAULT_EQUIPMENT}
-                onUpdateEquipment={(next) => updatePrefs({equipment: next})}
-                voiceSettings={prefs.voiceSettings ?? DEFAULT_VOICE_SETTINGS}
-                aiEffort={prefs.aiEffort ?? 'fast'}
-                mcpWorkerUrl={prefs.mcpWorkerUrl}
-                isOnline={isOnline}
-                isSaved={savedIds.includes(selectedRecipe.id)}
-                verifiedCount={getRecipeVerifiedCount(selectedRecipe)}
-                reduceAnimations={prefs.reduceAnimations}
-                onUpdateCustomPrice={handleUpdateCustomPrice}
-                onUpdateRecipePhoto={handleUpdateRecipePhoto}
-                onToggleSave={handleToggleSave}
-                onConfirmTasty={handleConfirmTasty}
-                onStartCookMode={(recipe, servings) => {
-                  setCookModeState({recipe, servings});
-                }}
-                onClose={() => {
-                  setSelectedRecipeServings(undefined);
-                  setSelectedRecipe(null);
-                }}
-              />
+              <Suspense fallback={null}>
+                <LazyRecipeDetailModal
+                  recipe={selectedRecipe}
+                  labels={labels}
+                  languageCode={prefs.languageCode}
+                  countryCode={prefs.countryCode}
+                  customPrices={prefs.customPrices}
+                  initialServings={selectedRecipeServings}
+                  equipment={prefs.equipment ?? DEFAULT_EQUIPMENT}
+                  onUpdateEquipment={(next) => updatePrefs({equipment: next})}
+                  voiceSettings={prefs.voiceSettings ?? DEFAULT_VOICE_SETTINGS}
+                  aiEffort={prefs.aiEffort ?? 'fast'}
+                  mcpWorkerUrl={prefs.mcpWorkerUrl}
+                  isOnline={isOnline}
+                  isSaved={savedIds.includes(selectedRecipe.id)}
+                  verifiedCount={getRecipeVerifiedCount(selectedRecipe)}
+                  reduceAnimations={prefs.reduceAnimations}
+                  onUpdateCustomPrice={handleUpdateCustomPrice}
+                  onUpdateRecipePhoto={handleUpdateRecipePhoto}
+                  onToggleSave={handleToggleSave}
+                  onConfirmTasty={handleConfirmTasty}
+                  onAddToShoppingList={handleAddRecipeToShoppingList}
+                  onQuickPlanMeal={handleQuickPlanMeal}
+                  onStartCookMode={(recipe, servings) => {
+                    setCookModeState({recipe, servings});
+                  }}
+                  onClose={() => {
+                    setSelectedRecipeServings(undefined);
+                    setSelectedRecipe(null);
+                  }}
+                />
+              </Suspense>
             </ErrorBoundary>
           )}
         </AnimatePresence>
@@ -1607,21 +1939,23 @@ export default function App() {
             sectionName="Cook Mode & Voice"
             onReset={() => setCookModeState(null)}
           >
-            <CookModeOverlay
-              recipe={cookModeState.recipe}
-              servings={cookModeState.servings}
-              labels={labels}
-              languageCode={prefs.languageCode}
-              voiceSettings={prefs.voiceSettings ?? DEFAULT_VOICE_SETTINGS}
-              reduceAnimations={prefs.reduceAnimations}
-              onOpenLiveChef={(r) => openLiveChef(r)}
-              onOpenRescue={() => setRescueModalOpen(true)}
-              onFinishAndVerify={(r) => {
-                handleConfirmTasty(r);
-                setCookModeState(null);
-              }}
-              onClose={() => setCookModeState(null)}
-            />
+            <Suspense fallback={null}>
+              <LazyCookModeOverlay
+                recipe={cookModeState.recipe}
+                servings={cookModeState.servings}
+                labels={labels}
+                languageCode={prefs.languageCode}
+                voiceSettings={prefs.voiceSettings ?? DEFAULT_VOICE_SETTINGS}
+                reduceAnimations={prefs.reduceAnimations}
+                onOpenLiveChef={(r) => openLiveChef(r)}
+                onOpenRescue={() => setRescueModalOpen(true)}
+                onFinishAndVerify={(r) => {
+                  handleConfirmTasty(r);
+                  setCookModeState(null);
+                }}
+                onClose={() => setCookModeState(null)}
+              />
+            </Suspense>
           </ErrorBoundary>
         )}
 
@@ -1632,14 +1966,16 @@ export default function App() {
               sectionName="Camera Coach"
               onReset={() => setLiveChefOpen(false)}
             >
-              <LiveChefModal
-                languageCode={prefs.languageCode}
-                recipeTitle={liveChefRecipeTitle}
-                voiceSettings={prefs.voiceSettings ?? DEFAULT_VOICE_SETTINGS}
-                aiEffort={prefs.aiEffort ?? 'fast'}
-                reduceAnimations={prefs.reduceAnimations}
-                onClose={() => setLiveChefOpen(false)}
-              />
+              <Suspense fallback={null}>
+                <LazyLiveChefModal
+                  languageCode={prefs.languageCode}
+                  recipeTitle={liveChefRecipeTitle}
+                  voiceSettings={prefs.voiceSettings ?? DEFAULT_VOICE_SETTINGS}
+                  aiEffort={prefs.aiEffort ?? 'fast'}
+                  reduceAnimations={prefs.reduceAnimations}
+                  onClose={() => setLiveChefOpen(false)}
+                />
+              </Suspense>
             </ErrorBoundary>
           )}
         </AnimatePresence>
@@ -1651,12 +1987,14 @@ export default function App() {
               sectionName="Rescue Solver"
               onReset={() => setRescueModalOpen(false)}
             >
-              <RescueSolverModal
-                languageCode={prefs.languageCode}
-                aiEffort={prefs.aiEffort ?? 'fast'}
-                reduceAnimations={prefs.reduceAnimations}
-                onClose={() => setRescueModalOpen(false)}
-              />
+              <Suspense fallback={null}>
+                <LazyRescueSolverModal
+                  languageCode={prefs.languageCode}
+                  aiEffort={prefs.aiEffort ?? 'fast'}
+                  reduceAnimations={prefs.reduceAnimations}
+                  onClose={() => setRescueModalOpen(false)}
+                />
+              </Suspense>
             </ErrorBoundary>
           )}
         </AnimatePresence>
@@ -1667,10 +2005,12 @@ export default function App() {
               sectionName="Live Map & Stores"
               onReset={() => setNearbyStoresOpen(false)}
             >
-              <NearbyStoresSheet
-                isOpen={nearbyStoresOpen}
-                onClose={() => setNearbyStoresOpen(false)}
-              />
+              <Suspense fallback={null}>
+                <LazyNearbyStoresSheet
+                  isOpen={nearbyStoresOpen}
+                  onClose={() => setNearbyStoresOpen(false)}
+                />
+              </Suspense>
             </ErrorBoundary>
           )}
         </AnimatePresence>

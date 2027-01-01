@@ -54,7 +54,7 @@ export type MealGoal =
 
 export type SpiceLevel = 'Mild' | 'Medium' | 'Sri Lankan Spicy';
 
-export type AppTab = 'discover' | 'kitchen-ai' | 'course' | 'cookbooks' | 'saved' | 'settings';
+export type AppTab = 'discover' | 'kitchen-ai' | 'course' | 'cookbooks' | 'saved' | 'store' | 'settings';
 
 export type AllergyFlag = 'dairy' | 'gluten' | 'nuts' | 'egg' | 'shellfish' | 'soy';
 

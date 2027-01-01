@@ -1,6 +1,12 @@
 // Admin authorization & blueprint-synced validation constants.
 // NOTE: Client-side checks are strictly for UX routing.
 // Real security is enforced exclusively on Google's servers by firestore.rules.
+import {
+  isValidEmailOrPhone,
+  isValidHttpUrl,
+  isValidNonNegativePriceText,
+  isValidPhone,
+} from '../utils/formSecurity';
 
 export const ADMIN_UID_PLACEHOLDER = 'ADMIN_UID_HERE';
 export const CONFIGURED_ADMIN_UID = (
@@ -94,16 +100,14 @@ export function isValidFirestoreId(id: string): boolean {
 }
 
 export function isSafeCatalogImageUrl(url: string): boolean {
-  const clean = String(url ?? '').trim();
-  if (clean.length > BLUEPRINT_LIMITS.imageUrlMax) return false;
-  if (clean === '') return true;
-  if (/^\/[^/]/.test(clean)) return true;
-  return /^https?:\/\/.+/.test(clean);
+  return isValidHttpUrl(url, true);
 }
 
 export function isSafePhonePattern(phone: string, maxLen: number): boolean {
   const clean = String(phone ?? '').trim();
-  return clean.length <= maxLen && /^[0-9+\-\s()]*$/.test(clean);
+  if (!clean) return true;
+  if (clean.length > maxLen) return false;
+  return isValidPhone(clean, true);
 }
 
 export function validateCatalogItemInput(input: CatalogItemInput): string | null {
@@ -123,8 +127,11 @@ export function validateCatalogItemInput(input: CatalogItemInput): string | null
   if (input.priceText.trim().length > BLUEPRINT_LIMITS.priceTextMax) {
     return `Price text must be ${BLUEPRINT_LIMITS.priceTextMax} characters or fewer.`;
   }
+  if (!isValidNonNegativePriceText(input.priceText, true)) {
+    return 'Price must be zero or a positive amount (no negative values).';
+  }
   if (!isSafeCatalogImageUrl(input.imageUrl)) {
-    return 'Image URL must be empty, a relative path (/...), or start with http:// or https://.';
+    return 'Image URL must be empty or start with http:// or https://.';
   }
   if (input.whatsappNote.trim().length > BLUEPRINT_LIMITS.whatsappNoteMax) {
     return `WhatsApp note must be ${BLUEPRINT_LIMITS.whatsappNoteMax} characters or fewer.`;
@@ -138,7 +145,7 @@ export function validateOrderInput(input: OrderInput): string | null {
     return `Customer name must be between ${BLUEPRINT_LIMITS.customerNameMin} and ${BLUEPRINT_LIMITS.customerNameMax} characters.`;
   }
   if (!isSafePhonePattern(input.customerPhone, BLUEPRINT_LIMITS.customerPhoneMax)) {
-    return 'Phone number may only contain digits, +, -, spaces, and parentheses.';
+    return 'Please enter a valid phone number (7–15 digits).';
   }
   const summary = input.itemSummary.trim();
   if (summary.length < BLUEPRINT_LIMITS.itemSummaryMin || summary.length > BLUEPRINT_LIMITS.itemSummaryMax) {
@@ -146,6 +153,9 @@ export function validateOrderInput(input: OrderInput): string | null {
   }
   if (input.totalText.trim().length > BLUEPRINT_LIMITS.totalTextMax) {
     return `Total text must be ${BLUEPRINT_LIMITS.totalTextMax} characters or fewer.`;
+  }
+  if (!isValidNonNegativePriceText(input.totalText, true)) {
+    return 'Order total cannot be negative.';
   }
   if (!ORDER_STATUSES.includes(input.status)) {
     return 'Invalid order status.';
@@ -162,8 +172,8 @@ export function validateAdminSettingsInput(input: AdminSettingsInput): string | 
     return `Store name must be between ${BLUEPRINT_LIMITS.storeNameMin} and ${BLUEPRINT_LIMITS.storeNameMax} characters.`;
   }
   const wa = input.whatsappNumber.trim();
-  if (wa.length > BLUEPRINT_LIMITS.whatsappNumberMax || !/^[0-9+\-\s]*$/.test(wa)) {
-    return 'WhatsApp number may only contain digits, +, -, and spaces (max 25 characters).';
+  if (wa && !isSafePhonePattern(wa, BLUEPRINT_LIMITS.whatsappNumberMax)) {
+    return 'Please enter a valid WhatsApp phone number (7–15 digits, max 25 characters).';
   }
   if (input.announcement.trim().length > BLUEPRINT_LIMITS.announcementMax) {
     return `Announcement must be ${BLUEPRINT_LIMITS.announcementMax} characters or fewer.`;
@@ -177,8 +187,8 @@ export function validateInquiryInput(input: InquiryInput): string | null {
     return `Name must be between ${BLUEPRINT_LIMITS.inquiryNameMin} and ${BLUEPRINT_LIMITS.inquiryNameMax} characters.`;
   }
   const contact = input.contact.trim();
-  if (contact.length < BLUEPRINT_LIMITS.inquiryContactMin || contact.length > BLUEPRINT_LIMITS.inquiryContactMax) {
-    return `Contact must be between ${BLUEPRINT_LIMITS.inquiryContactMin} and ${BLUEPRINT_LIMITS.inquiryContactMax} characters.`;
+  if (!isValidEmailOrPhone(contact)) {
+    return 'Please enter a valid email address or phone number.';
   }
   const message = input.message.trim();
   if (message.length < BLUEPRINT_LIMITS.inquiryMessageMin || message.length > BLUEPRINT_LIMITS.inquiryMessageMax) {

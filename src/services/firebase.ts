@@ -41,7 +41,18 @@ export function getFirebaseApp(): FirebaseApp {
   return cachedApp;
 }
 
+// App Check / reCAPTCHA intentionally disabled (replaced by Cloudflare Turnstile).
+// Kept as safe no-op stubs so callers stay compatible without crashing.
+export function ensureAppCheckInitialized(): null {
+  return null;
+}
+
+export function isAppCheckEnabled(): boolean {
+  return false;
+}
+
 export const app = getFirebaseApp();
+
 export const db = (() => {
   if (!cachedDb) {
     // Explicit firestoreDatabaseId is mandatory (never rely on '(default)')
@@ -62,6 +73,7 @@ export function getFirebaseProjectInfo() {
     projectId: firebaseConfig.projectId,
     firestoreDatabaseId: firebaseConfig.firestoreDatabaseId,
     authDomain: firebaseConfig.authDomain,
+    appCheckEnabled: isAppCheckEnabled(),
   };
 }
 
